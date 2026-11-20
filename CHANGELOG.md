@@ -1,5 +1,43 @@
 # Changelog
 
+## 2026-11-20
+
+### Step 4 OKF bundle assignment and canonical reuse
+
+- Step 4 / Summary Creation now emits exactly one source-summary with a content-derived title and a required `memex_okf_bundle` knowledge-domain assignment.
+- Added strict bundle-reuse guidance: reuse an observed existing bundle by default; creating narrower synonyms, locality variants, venue variants, date variants or event-subtype variants is exceptional.
+- Added deterministic canonicalisation of obvious legacy bundle variants against observed bundle names and a full-catalogue `okfBundle` path so canonicalisation is not limited to pages loaded with full context.
+- Added a global OKF bundle audit/backfill action that reports missing bundles, generic bundles, distinct bundle counts and likely canonical variants, and persists bundle metadata into the maintained Wiki catalogue.
+- Existing live bundle variants such as `community-events-and-leisure` and `liphook-local-events` were observed during controlled reruns; automatic collapse is not yet confirmed for those legacy assignments.
+
+### Step 5 bundle-scoped Trail Refresh
+
+- Added multi-select OKF bundle scope to Memex Trail Refresh. Preview reviews only raw HedgeDoc sources whose deterministic source-summary belongs to a selected bundle.
+- Bundle scope and source membership are bound into the preview/checkpoint identity; Apply rejects stale previews if the Wiki catalogue or bundle membership changes.
+- Scoped Apply preserves Trail blocks containing any out-of-scope source and replaces only fully in-scope maintained Trail blocks; the complete `## Sources` section remains unchanged.
+- Live scoped Apply completed with **533 sources preserved**, **6 scoped sources reviewed**, **100 out-of-scope Trail blocks preserved**, and **2 scoped generated Trails**, increasing the maintained Trail count from **100 to 102**.
+
+### Step 5 bundle-scoped OKF source-summary refresh
+
+- Added the same multi-select bundle scope to the automated OKF source-summary Topic/Entity refresh.
+- Scoped refresh classifies only summaries in selected bundles and merges refreshed decisions into the persistent OKF source index instead of replacing out-of-scope decisions.
+- Bundle catalogue hash is part of job verification so bundle membership changes stale the job before Apply.
+- Live Apply reviewed and verified **8/8** source summaries in **2/2** LLM batches, discovered **15 Topics** and **20 Entities**, produced **64** source-backed co-occurrence candidates, and rejected **2** unsupported candidates.
+- The maintained derived Wiki catalogue at Apply contained **1,785 pages**: **459 source-summary**, **643 entity**, **676 topic**, **5 comparison**, and **2 synthesis** pages.
+
+### Bundle catalogue repair and deployment
+
+- Diagnosed an empty Step 5 bundle selector: source-summary frontmatter carried `memex_okf_bundle`, but `memex-wiki-index` and `WikiIndexEntry` did not persist/expose it.
+- Patched the Wiki index parser/writer and normal source-summary registry commit path to carry `okfBundle`.
+- Backfilled exactly **10** currently bundle-bearing source summaries into `memex-wiki-index`, then rebuilt/deployed the frontend and restarted `hedgedoc-nodebook.service`; the bundle selectors became available.
+- Frontend build initially exposed a duplicate `okfBundle` TypeScript property introduced during the repair; the duplicate was removed and the subsequent production build/deploy completed successfully.
+
+### 18 November inventory Step 4 rerun — unresolved
+
+- Prepared a rerun scope from **2026-11-18** for source-summary pages tagged `memex-wiki`, `memex-source-summary`, and `inventory`, resolving each derived summary back to its raw HedgeDoc source.
+- The first direct scoped run failed while committing a derived Wiki mutation: `/memex-wiki-maintain` returned HTTP 500; rollback of `memex-network` then hit HTTP 429. The failing source remained unprocessed.
+- Direct replay rows using `snapshot-process` were unsuitable for operator visibility in `/memex-queue/manage`; the intended recovery path is normal visible `orphan-repair` pending rows operated through Step 4 / Summary Creation.
+
 ## 2026-11-03
 
 ### Wiki Chat deterministic retrieval corrections

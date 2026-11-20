@@ -1,5 +1,69 @@
 # Roadmap
 
+## OKF bundle-scoped Step 4 / Step 5 — Priority (2026-11-20)
+
+### Confirmed status
+
+- Step 4 remains source-local Summary Creation: exactly one derived source-summary and no corpus-global Trail, Topic, Entity, Comparison, Synthesis or association generation.
+- Source summaries now carry `memex_okf_bundle` and the maintained Wiki catalogue persists/exposes bundle membership.
+- Step 5 Trail Refresh supports one or more selected OKF bundles.
+- Step 5 OKF source-summary refresh supports the same bundle selection and merges scoped results into the persistent OKF index.
+- Bundle membership is part of preview/job identity so stale membership blocks Apply.
+- Live scoped Trail Apply preserved 533 sources and all 100 out-of-scope Trail blocks while reviewing 6 scoped sources and generating 2 new scoped Trails.
+- Live OKF refresh verified 8/8 summaries and produced 15 Topics, 20 Entities and 64 source-backed co-occurrence candidates.
+- The frontend catalogue repair and production deployment completed successfully.
+
+### Next
+
+- Queue the inventory source set from 18 November 2026 onward as visible `/memex-queue/manage` `orphan-repair` items and rerun through Step 4 Summary Creation.
+- Diagnose the derived-Wiki HTTP 500 and subsequent rollback HTTP 429 seen on the failed direct rerun before starting a large unattended batch.
+- Re-run the OKF bundle audit after the inventory rerun and review:
+  - missing bundles;
+  - generic bundles;
+  - distinct bundles;
+  - canonical variant candidates.
+- Review legacy variants including `community-events-and-leisure` and `liphook-local-events`; controlled reruns did not prove they were automatically collapsed.
+- Define explicit behaviour for source summaries with no bundle when the operator chooses “all bundles”.
+- Keep `memex/queue.jsonl`, `memex/index.md`, `memex/log.md` and `/backups/builds` runtime artefacts out of Git.
+
+### Safety invariants
+
+- Trail Preview remains non-mutating.
+- Apply requires the exact preview hash plus explicit `APPLY`.
+- Scoped Trail Apply must preserve Sources and any Trail crossing outside the selected scope.
+- Scoped OKF Apply must preserve out-of-scope source classifications.
+- Bundle catalogue/source membership changes require a new Preview.
+
+
+## Step 4 / Step 5 OKF bundle workflow — Priority (2026-11-20)
+
+### Confirmed status
+
+- Step 4 is source-local Summary Creation: exactly one derived source-summary, content-derived title, required `memex_okf_bundle`, no Trail review, no Topic/Entity/comparison/synthesis generation, and no association candidate generation.
+- Step 5 now supports selecting one or more OKF bundles independently for both Memex Trail Refresh and OKF source-summary refresh.
+- Trail Refresh binds bundle scope and exact scoped-source membership into Preview state and preserves any existing Trail block that contains an out-of-scope source.
+- Live Trail Apply validated the scoped behaviour with **533 total sources**, **6 scoped sources reviewed**, **100 out-of-scope Trail blocks preserved**, and **102 total Trails** after Apply.
+- OKF source-summary refresh merges scoped classifications into the persistent source index, preserving out-of-scope classifications; live Apply completed **8/8** source verification with **15 Topics**, **20 Entities**, and **64** source-backed co-occurrence candidates.
+- The Wiki catalogue now carries `okfBundle` and exactly **10** current source-summary rows were backfilled into `memex-wiki-index` so Step 5 selectors can load the observed bundles.
+- Production frontend build/deploy and one combined-service restart completed successfully after the bundle-catalogue repair.
+
+### Next
+
+- Requeue the **18 November 2026 onward** inventory sources as normal visible `/memex-queue/manage` `orphan-repair` rows and run them through **4. Summary Creation**; do not use hidden `snapshot-process` rows for this operator workflow.
+- Before bulk rerun, diagnose the derived Wiki commit HTTP 500 and the rollback HTTP 429 seen on `hp-000002`; preserve the failed queue item as pending until the failure is understood.
+- After each rerun batch, verify the published source-summary has a valid `memex_okf_bundle`, content-derived title, correct raw-source linkage, and queue status `processed`.
+- Re-run the global OKF bundle audit after the inventory rerun and review `missingBundle`, `genericBundle`, `distinctBundles`, and `variantCandidates`.
+- Decide whether legacy variants such as `community-events-and-leisure` and `liphook-local-events` should be migrated explicitly to `community-events`; current controlled reruns did not prove those variants were collapsed automatically.
+- Clarify “Select all bundles” semantics when unassigned summaries exist. The current named-bundle selection excludes summaries with no `memex_okf_bundle`; either keep the audit at `missingBundle=0` or add an explicit All/Unassigned scope.
+- Keep runtime files (`memex/queue.jsonl`, `memex/index.md`, `memex/log.md`) and generated build/snapshot artefacts out of Git.
+
+### Apply safety
+
+- Trail Preview remains non-mutating and Apply still requires the exact preview hash plus explicit `APPLY` confirmation.
+- Bundle catalogue hash and scoped source aliases must match at Apply time; regenerate Preview if bundle membership changes.
+- Scoped Trail Apply must preserve the full Sources section and all Trail blocks that cross outside the selected bundle scope.
+- Scoped OKF Apply must merge into the persistent source index and preserve out-of-scope classifications before Topic/Entity publication.
+
 ## Wiki Chat rate-limit / reference fan-out — Priority (2026-11-03)
 
 ### Confirmed status

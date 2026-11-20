@@ -51,6 +51,7 @@ type Page = {
   alias: string
   title: string
   description: string
+  okfBundle: string
   type: 'source-summary' | 'topic' | 'entity'
   hash: string
   rawAliases: string[]
@@ -76,6 +77,8 @@ type Job = {
   decisions: ClassifiedSummary[]
   rejectedCandidates?: number
   flaggedSummaries?: string[]
+  bundles?: string[]
+  bundleCatalogueHash?: string
 }
 
 // Only serializes this process's refresh requests. Disk snapshots still prevent
@@ -163,6 +166,7 @@ async function catalogue(): Promise<{ summaries: Page[]; topics: Page[]; entitie
         typeof v.alias !== 'string' || typeof v.title !== 'string') return []
     return [{ alias: v.alias, title: v.title, type: v.pageType,
       description: typeof v.description === 'string' ? v.description : '',
+      okfBundle: typeof v.okfBundle === 'string' ? v.okfBundle.trim() : '',
       hash: '', rawAliases: [], excerpt: '' }]
   }).sort((a, b) => a.alias.localeCompare(b.alias))
   if (entries.length > 2500) throw new Error('OKF catalogue exceeds 2500 pages')
@@ -219,6 +223,34 @@ function registryHash(snapshot: { summaries: Page[]; topics: Page[]; entities: P
 
 function sourceHash(pages: Page[]): string {
   return sha(JSON.stringify(pages.map((p) => [p.alias, p.hash])))
+}
+
+function bundleCatalogueHash(pages: Page[]): string {
+  return sha(JSON.stringify(
+    pages
+      .map((page) => [page.alias, page.okfBundle])
+      .sort((left, right) => String(left[0]).localeCompare(String(right[0]))),
+  ))
+}
+
+function normalizeBundleSelection(value: unknown, summaries: Page[]): string[] {
+  if (value === undefined) return []
+  if (!Array.isArray(value)) throw new Error('bundles must be an array')
+  const observed = new Set(
+    summaries.map((page) => page.okfBundle).filter((name) => name.length > 0)
+  )
+  const selected: string[] = []
+  for (const raw of value) {
+    if (typeof raw !== 'string') throw new Error('bundle names must be strings')
+    const name = raw.trim()
+    if (!name || name.length > 120 || /[\r\n\x00-\x1f]/.test(name)) {
+      throw new Error('Invalid OKF bundle name')
+    }
+    if (!observed.has(name)) throw new Error(`Unknown OKF bundle: ${name}`)
+    if (!selected.includes(name)) selected.push(name)
+    if (selected.length > 128) throw new Error('At most 128 bundles may be selected')
+  }
+  return selected.sort((left, right) => left.localeCompare(right))
 }
 
 // Invalid model output is retryable; it is NEVER converted into empty reviews.
@@ -556,6 +588,7 @@ function publicJob(job: Job | null) {
     reviews: job.decisions.length, sourceSummaries: job.summaries.length,
     wikiTopics: job.topics.length, wikiEntities: job.entities.length,
     model: job.model, provider: job.provider,
+    bundles: job.bundles ?? [],
     rejectedCandidates: job.rejectedCandidates ?? 0,
     flaggedSummaries: job.flaggedSummaries ?? [],
     generatedTopics: groups.topics, generatedEntities: groups.entities,
@@ -610,15 +643,22 @@ export async function POST(request: NextRequest) {
           catalogue(), readSourceIndex(), readMemexModelSettings(),
         ])
         if (!pages.summaries.length) throw new Error('No source-summary wiki pages found')
+        const bundles = normalizeBundleSelection(input.bundles, pages.summaries)
+        const scope = new Set(bundles)
+        const summaries = bundles.length
+          ? pages.summaries.filter((page) => scope.has(page.okfBundle))
+          : pages.summaries
+        if (!summaries.length) throw new Error('Selected OKF bundle scope contains no source summaries')
         const now = new Date().toISOString()
         const job: Job = { version: 3, id: randomBytes(16).toString('hex'),
           createdAt: now, updatedAt: now, state: 'running',
           model: settings.defaultModel, provider: settings.provider,
           snapshotHash: '', registryHash: registryHash(pages), verified: 0,
           expectedIndexRevision: saved.revision,
-          summaries: pages.summaries, topics: pages.topics, entities: pages.entities,
-          step: 0, totalSteps: Math.ceil(pages.summaries.length / CHUNK), decisions: [],
+          summaries, topics: pages.topics, entities: pages.entities,
+          step: 0, totalSteps: Math.ceil(summaries.length / CHUNK), decisions: [],
           rejectedCandidates: 0, flaggedSummaries: [],
+          bundles, bundleCatalogueHash: bundleCatalogueHash(pages.summaries),
         }
         await writeJob(job)
         return publicJob(job)
@@ -669,8 +709,10 @@ export async function POST(request: NextRequest) {
           job.updatedAt = new Date().toISOString()
           if (job.verified === job.summaries.length) {
             const live = await catalogue()
-            if (registryHash(live) !== job.registryHash) {
-              throw new Error('STALE_PREVIEW: Wiki catalogue changed')
+            if (registryHash(live) !== job.registryHash ||
+                (job.bundleCatalogueHash &&
+                  bundleCatalogueHash(live.summaries) !== job.bundleCatalogueHash)) {
+              throw new Error('STALE_PREVIEW: Wiki catalogue or bundle membership changed')
             }
             job.state = 'ready'
           }
@@ -700,20 +742,32 @@ export async function POST(request: NextRequest) {
         // One Wiki catalogue lookup, not 342 separate page fetches.
         const [live, stored] = await Promise.all([catalogue(), readSourceIndex()])
         if (registryHash(live) !== job.registryHash ||
+            (job.bundleCatalogueHash &&
+              bundleCatalogueHash(live.summaries) !== job.bundleCatalogueHash) ||
             sourceHash(job.summaries) !== job.snapshotHash ||
             stored.revision !== job.expectedIndexRevision) {
-          throw new Error('STALE_PREVIEW: Wiki catalogue or OKF index changed')
+          throw new Error('STALE_PREVIEW: Wiki catalogue, bundle membership, or OKF index changed')
         }
+        const scopedAliases = new Set(job.summaries.map((page) => page.alias))
+        const preserved = job.bundles?.length && stored.index
+          ? stored.index.summaries.filter((summary) => !scopedAliases.has(summary.alias))
+          : []
+        const mergedSummaries = [...preserved, ...job.decisions]
+          .sort((left, right) => left.alias.localeCompare(right.alias))
         const next: SourceIndex = {
           version: 1, updatedAt: new Date().toISOString(),
-          sourceSnapshotHash: job.snapshotHash,
-          model: job.model, provider: job.provider, summaries: job.decisions,
+          sourceSnapshotHash: sha(JSON.stringify({
+            prior: stored.index?.sourceSnapshotHash ?? '',
+            scopeSnapshot: job.snapshotHash,
+            aliases: mergedSummaries.map((summary) => summary.alias),
+          })),
+          model: job.model, provider: job.provider, summaries: mergedSummaries,
         }
         await writeSourceIndex(next, job.expectedIndexRevision)
         job.state = 'applied'
         job.updatedAt = new Date().toISOString()
         await writeJob(job)
-        return { ...publicJob(job), committed: true, sourceSummariesApplied: next.summaries.length }
+        return { ...publicJob(job), committed: true, sourceSummariesApplied: job.decisions.length, sourceIndexTotal: next.summaries.length }
       }
       throw new Error('Unsupported OKF refresh action')
     })

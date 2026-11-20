@@ -357,6 +357,32 @@ def wiki_source_anchor(markdown):
     return value if re.fullmatch(r"[a-z0-9][a-z0-9-]{0,159}", value) else ""
 
 
+def wiki_okf_bundle(markdown):
+    frontmatter_match = re.match(r"^---\r?\n([\s\S]*?)\r?\n---", markdown)
+    if not frontmatter_match:
+        return ""
+
+    match = re.search(
+        r"(?m)^memex_okf_bundle:\s*(.+?)\s*$",
+        frontmatter_match.group(1),
+    )
+    if not match:
+        return ""
+
+    value = match.group(1).strip()
+    if value.startswith('"'):
+        try:
+            decoded = json.loads(value)
+            if isinstance(decoded, str):
+                value = decoded
+        except json.JSONDecodeError:
+            value = value.strip('"')
+    elif value.startswith("'") and value.endswith("'"):
+        value = value[1:-1]
+
+    return " ".join(value.split())[:120]
+
+
 def wiki_heading_anchor(value):
     text = re.sub(r"[`*_~]", "", value).strip().casefold()
     text = re.sub(r"[^a-z0-9\s-]", "", text)
@@ -1142,7 +1168,7 @@ def docling_printed_page_map(content):
     }
 
 
-def load_wiki_context(queued_title):
+def load_wiki_context(queued_title, queued_alias):
     catalogue = wiki_json_request(WIKI_MAINTAIN_URL)
     raw_pages = catalogue.get("pages", [])
     if not isinstance(raw_pages, list):
@@ -1166,14 +1192,34 @@ def load_wiki_context(queued_title):
             "title": title,
             "description": description,
             "sourceAliases": [],
+            "sourceAnchor": "",
+            "okfBundle": "",
             "fullContext": False,
         }
         catalogue_lines.append(
             f"- [{page_type}] {title} | alias={alias} | {description}"
         )
 
-    priority_key = ("source-summary", queued_title.casefold())
-    if priority_key in registry:
+    # Source-summary identity is the deterministic raw-source alias, not its
+    # human title. Titles are deliberately allowed to differ from source names.
+    priority_alias = deterministic_source_summary_alias(queued_alias)
+    priority_key = next(
+        (
+            key
+            for key, page in registry.items()
+            if page.get("pageType") == "source-summary"
+            and page.get("alias") == priority_alias
+        ),
+        None,
+    )
+
+    # Legacy fallback for pre-deterministic source-summary pages.
+    if priority_key is None:
+        legacy_key = ("source-summary", queued_title.casefold())
+        if legacy_key in registry:
+            priority_key = legacy_key
+
+    if priority_key is not None:
         priority_page = registry.pop(priority_key)
         registry = {priority_key: priority_page, **registry}
 
@@ -1214,7 +1260,25 @@ def load_wiki_context(queued_title):
         included += 1
         page["sourceAliases"] = wiki_source_aliases(markdown)
         page["sourceAnchor"] = wiki_source_anchor(markdown)
+        page["okfBundle"] = wiki_okf_bundle(markdown)
         page["fullContext"] = True
+
+    observed_bundles = sorted(
+        {
+            str(page.get("okfBundle") or "").strip()
+            for page in registry.values()
+            if page.get("fullContext") and page.get("okfBundle")
+        },
+        key=str.casefold,
+    )
+    if observed_bundles:
+        context_parts.extend(
+            [
+                "",
+                "EXISTING OKF BUNDLES OBSERVED IN FULL CONTEXT:",
+                *[f"- {name}" for name in observed_bundles],
+            ]
+        )
 
     if included == 0:
         context_parts.append("(no full derived pages currently supplied)")
@@ -1358,6 +1422,177 @@ def synthesize_memex_summary_only(candidate, source_text):
     return dict(candidate, wiki_pages=new_pages), count
 
 
+SOURCE_FILE_EXTENSION_RE = re.compile(
+    r"\.(?:pdf|docx?|pptx?|xlsx?|txt|md|markdown|rtf|odt|ods|odp|"
+    r"csv|tsv|json|html?|xml|epub|zip)\s*$",
+    re.I,
+)
+
+
+def source_summary_title_identity(value):
+    text = " ".join(str(value or "").split()).casefold()
+    text = SOURCE_FILE_EXTENSION_RE.sub("", text)
+    text = re.sub(r"[_-]+", " ", text)
+    text = re.sub(r"[^\w\s]", " ", text)
+    return " ".join(text.split())
+
+
+def docling_source_filename(source_text):
+    if not isinstance(source_text, str):
+        return ""
+    start = source_text.find("{")
+    if start < 0:
+        return ""
+    try:
+        doc, _ = json.JSONDecoder().raw_decode(source_text[start:])
+    except (TypeError, ValueError):
+        return ""
+    if not isinstance(doc, dict):
+        return ""
+    origin = doc.get("origin") if isinstance(doc.get("origin"), dict) else {}
+    return str(origin.get("filename") or doc.get("name") or "").strip()
+
+
+def validate_source_summary_title(title, source_title, source_text, queued_alias):
+    title_key = source_summary_title_identity(title)
+    if not title_key:
+        raise ValueError("source-summary title must be a meaningful content title")
+
+    if SOURCE_FILE_EXTENSION_RE.search(title):
+        raise ValueError(
+            "source-summary title must be content-derived; filenames are forbidden"
+        )
+
+    if title.strip().casefold() == str(queued_alias or "").strip().casefold():
+        raise ValueError(
+            "source-summary title must be content-derived; raw aliases are forbidden"
+        )
+
+    for raw_value in (
+        source_title,
+        docling_source_filename(source_text),
+    ):
+        raw_key = source_summary_title_identity(raw_value)
+        if raw_key and title_key == raw_key:
+            raise ValueError(
+                "source-summary title must be content-derived and must not copy "
+                "the raw source title or filename"
+            )
+
+
+def normalize_okf_bundle_name(value):
+    name = " ".join(str(value or "").split())
+    if not name:
+        raise ValueError("source-summary requires one primary okfBundle")
+    if len(name) > 120:
+        raise ValueError("source-summary okfBundle must be <= 120 characters")
+    if name.casefold() in {
+        "bundle 1",
+        "bundle 2",
+        "general",
+        "misc",
+        "miscellaneous",
+        "other",
+        "unassigned",
+    }:
+        raise ValueError(
+            "source-summary okfBundle must name a specific knowledge domain"
+        )
+    if SOURCE_FILE_EXTENSION_RE.search(name):
+        raise ValueError("source-summary okfBundle must not be a filename")
+    return name
+
+
+def canonicalize_okf_bundle_name(bundle_name, observed_bundles):
+    """Collapse obvious legacy bundle variants onto an observed canonical bundle."""
+    chosen = normalize_okf_bundle_name(bundle_name)
+    if not chosen:
+        return chosen
+
+    observed = []
+    counts = {}
+    seen = set()
+    for raw in observed_bundles or []:
+        try:
+            name = normalize_okf_bundle_name(raw)
+        except ValueError:
+            continue
+        key = name.casefold()
+        counts[key] = counts.get(key, 0) + 1
+        if key not in seen:
+            seen.add(key)
+            observed.append(name)
+
+    if not observed:
+        return chosen
+
+    chosen_key = chosen.casefold()
+    for name in observed:
+        if name.casefold() == chosen_key:
+            return name
+
+    connector_tokens = {
+        "and", "or", "the", "of", "for", "in", "at", "to",
+    }
+    generic_tokens = {
+        "community", "local", "locality", "regional", "region",
+        "leisure", "general", "misc", "miscellaneous", "other",
+        "nearby",
+    }
+
+    def tokens(name):
+        return [
+            token
+            for token in re.split(r"[^a-z0-9]+", name.casefold())
+            if token and token not in connector_tokens
+        ]
+
+    def family(name):
+        raw = tokens(name)
+        if "local" in raw and raw[-1:] in (["event"], ["events"]):
+            raw = raw[raw.index("local"):]
+        core = [token for token in raw if token not in generic_tokens]
+        return tuple(core or raw)
+
+    chosen_tokens = tokens(chosen)
+    chosen_set = set(chosen_tokens)
+    chosen_family = family(chosen)
+
+    candidates = []
+    for name in observed:
+        observed_tokens = tokens(name)
+        observed_set = set(observed_tokens)
+        if family(name) != chosen_family:
+            continue
+
+        overlap = len(chosen_set & observed_set)
+        subset = bool(observed_set) and observed_set < chosen_set
+        locality_variant = (
+            "local" in chosen_tokens
+            and chosen_tokens[-1:] in (["event"], ["events"])
+        )
+        if not (subset or overlap >= 2 or locality_variant):
+            continue
+
+        key = name.casefold()
+        candidates.append(
+            (
+                overlap,
+                counts.get(key, 0),
+                -len(observed_tokens),
+                name,
+            )
+        )
+
+    if not candidates:
+        return chosen
+
+    candidates.sort(reverse=True)
+    return candidates[0][3]
+
+
+
+
 def normalize_wiki_mutations(
     result,
     registry,
@@ -1365,6 +1600,7 @@ def normalize_wiki_mutations(
     allowed_source_pages=None,
     source_page_map=None,
     source_text=None,
+    source_title=None,
     allow_extract_fallback=False,
 ):
     raw_pages = result.get("wiki_pages")
@@ -1401,6 +1637,13 @@ def normalize_wiki_mutations(
             raise ValueError(f"Unsupported derived wiki pageType: {page_type}")
         if not title or len(title) > 160:
             raise ValueError("Every derived wiki page needs a title <= 160 chars")
+        if page_type == "source-summary":
+            validate_source_summary_title(
+                title,
+                source_title,
+                source_text,
+                queued_alias,
+            )
         if not description or len(description) > 500:
             raise ValueError(
                 "Every derived wiki page needs a description <= 500 chars"
@@ -1472,6 +1715,13 @@ def normalize_wiki_mutations(
             raise ValueError(
                 f"Refusing unsafe rewrite of {existing['alias']}: "
                 "full current page content was not supplied to the LLM"
+            )
+
+        okf_bundle = ""
+        if page_type == "source-summary":
+            okf_bundle = normalize_okf_bundle_name(
+                raw.get("okfBundle")
+                or (existing or {}).get("okfBundle")
             )
 
         if page_type == "source-summary":
@@ -1581,12 +1831,36 @@ def normalize_wiki_mutations(
                             flush=True,
                         )
 
+        if page_type == "source-summary":
+            observed_bundle_names = [
+                str(candidate.get("okfBundle") or "").strip()
+                for candidate in registry.values()
+                if candidate is not existing
+                and candidate.get("pageType") == "source-summary"
+                and candidate.get("fullContext")
+                and candidate.get("okfBundle")
+            ]
+            canonical_okf_bundle = canonicalize_okf_bundle_name(
+                okf_bundle,
+                observed_bundle_names,
+            )
+            if canonical_okf_bundle != okf_bundle:
+                print(
+                    "MEMEX OKF bundle canonicalized:",
+                    f"from={okf_bundle!r}",
+                    f"to={canonical_okf_bundle!r}",
+                    f"observed={len(observed_bundle_names)}",
+                    flush=True,
+                )
+                okf_bundle = canonical_okf_bundle
+
         page = {
             "pageType": page_type,
             "title": title,
             "description": description,
             "tags": [str(tag) for tag in tags if isinstance(tag, str)],
             "sourceAliases": source_aliases,
+            "okfBundle": okf_bundle,
             "body": body,
         }
 
@@ -2069,6 +2343,9 @@ Required top-level fields:
 Wiki requirements:
 - wiki_pages must contain exactly ONE page whose pageType is "source-summary"
 - that source-summary must represent the currently queued source
+- its title must be content-derived and must not copy the raw source title,
+  uploaded filename, filename stem, path, extension or source alias
+- it must contain exactly one meaningful okfBundle knowledge-domain label
 - its sourceAliases must include the queued raw source alias: {queued_alias}
 - do not create a second source-summary for the same queued source
 - preserve valid entity/topic/comparison/synthesis pages where justified
@@ -2668,7 +2945,7 @@ trail_mode = (
 )
 
 wiki_context, wiki_registry, wiki_context_page_count, wiki_catalogue_count = (
-    load_wiki_context(queued_doc["title"])
+    load_wiki_context(queued_doc["title"], queued_alias)
 )
 print(
     "MEMEX derived wiki context:",
@@ -3043,7 +3320,8 @@ Return exactly one JSON object with these top-level fields:
   "wiki_pages": [
     {
       "pageType": "source-summary",
-      "title": "canonical page title",
+      "title": "content-derived knowledge title",
+      "okfBundle": "stable primary knowledge-domain bundle",
       "description": "one-line description",
       "tags": ["specific-tag"],
       "body": "complete Markdown body without YAML frontmatter"
@@ -3054,6 +3332,41 @@ Return exactly one JSON object with these top-level fields:
 
 Source-summary requirements:
 - Produce a meaningful original synthesis, not extracted passages.
+- The title MUST be derived from the document's actual subject matter.
+  Never copy the raw HedgeDoc title, uploaded filename, filename stem, path,
+  extension or source alias as the source-summary title.
+- Set okfBundle to exactly ONE primary knowledge-domain bundle.
+- Choose the bundle from the source's dominant subject, purpose and likely
+  retrieval/navigation context — never from filename, file format or incidental
+  keywords.
+- OKF BUNDLE REUSE POLICY — EXISTING BUNDLES ARE CANONICAL:
+  * Reuse is the default. If any observed existing bundle reasonably covers the
+    source's dominant knowledge domain and navigation purpose, return that exact
+    existing bundle name.
+  * Creating a new bundle is exceptional. Create one only when NO observed
+    existing bundle can reasonably contain the source without changing its
+    dominant knowledge domain.
+  * Do NOT create a narrower synonym, expanded variant, locality-specific variant,
+    venue-specific variant, date-specific variant, or event-subtype variant of an
+    existing bundle merely to be more descriptive.
+  * Prefer the broader stable corpus identity over extra specificity. For example,
+    when community-events already exists, reuse community-events for local cinema,
+    theatre, leisure, and similar community event sources instead of inventing
+    community-events-and-leisure, liphook-local-events, or equivalent variants.
+  * Bundle identity is for a stable navigable knowledge-domain corpus, not a tag.
+    Put narrower distinctions in title, description, tags, Topics, Entities, or
+    Trails rather than multiplying bundle names.
+  * On revision, preserve a canonical existing memex_okf_bundle. If the current
+    assignment is a legacy narrower synonym, expanded variant, locality-specific
+    variant, venue-specific variant, or event-subtype variant and another observed
+    existing bundle is the broader canonical fit, migrate to that exact existing
+    bundle instead of preserving the legacy variant.
+- Reuse an existing memex_okf_bundle name shown in CURRENT DERIVED WIKI CONTEXT
+  when there is a clear semantic fit. Otherwise create a concise, specific new
+  domain bundle. Never return generic labels such as Bundle 1, Bundle 2,
+  General, Misc, Other or Unassigned.
+- When revising an existing source-summary, preserve its current bundle unless
+  the revised evidence materially changes its primary knowledge domain.
 - Use 2-4 thematic ## headings and 5-9 substantive findings when evidence permits.
 - Preserve supported prior source-summary knowledge when its full current page is
   supplied in CURRENT DERIVED WIKI CONTEXT.
@@ -3080,6 +3393,8 @@ NEW OR REVISED SOURCE:
             f"wiki_context_chars={len(wiki_context)}",
             "trails_in_prompt=0",
             "associations=disabled",
+            "okf_bundle=required",
+            "title=content-derived",
             flush=True,
         )
 
@@ -3277,6 +3592,7 @@ wiki_mutations = normalize_wiki_mutations_with_repair(
     verified_source_pages,
     source_page_map,
     source_text=queued_doc["content"],
+    source_title=queued_doc["title"],
 )
 if SOURCE_SUMMARY_ONLY:
     wiki_mutations = [
@@ -3287,6 +3603,13 @@ if SOURCE_SUMMARY_ONLY:
         raise ValueError(
             "Step 4 Summary Creation requires exactly one source-summary mutation"
         )
+    summary_page = wiki_mutations[0]
+    print(
+        "MEMEX Step 4 source-summary:",
+        f"title={summary_page['title']!r}",
+        f"okf_bundle={summary_page.get('okfBundle', '')!r}",
+        flush=True,
+    )
 
 print(
     "LLM derived wiki mutations:",

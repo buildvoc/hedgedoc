@@ -3,12 +3,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 
 type Page = { alias: string; title: string; pageType: string }
+type BundleOption = { name: string; count: number }
 type Relation = { topicAlias: string; entityAlias: string; rationale: string; approvedAt: string }
 type Catalogue = {
   topics: Page[]
   entities: Page[]
   relations: Relation[]
   writeEnabled: boolean
+  bundles?: BundleOption[]
   counts?: {
     sourceSummary: number
     entity: number
@@ -35,6 +37,7 @@ type Job = {
   wikiTopics?: number
   wikiEntities?: number
   model?: string
+  bundles?: string[]
   generatedTopics?: Group[]
   generatedEntities?: Group[]
   navigationCandidates?: Pair[]
@@ -73,11 +76,22 @@ export function MemexOkfTopicEntitySection() {
   const [wikiJob, setWikiJob] = useState<WikiPublish | null>(null)
   const [wikiConfirmation, setWikiConfirmation] = useState('')
 
+  const [selectedBundles, setSelectedBundles] = useState<string[]>([])
+  const bundleInitRef = useRef(false)
+
   const refreshCatalogue = useCallback(async () => {
     const response = await fetch('/memex-okf-topic-entity', { cache: 'no-store' })
     const body = (await response.json()) as Catalogue
     if (!response.ok) throw new Error(body.error ?? `HTTP ${response.status}`)
     setCatalogue(body)
+    const options = Array.isArray(body.bundles) ? body.bundles : []
+    if (!bundleInitRef.current) {
+      setSelectedBundles(options.map((item) => item.name))
+      bundleInitRef.current = true
+    } else {
+      const known = new Set(options.map((item) => item.name))
+      setSelectedBundles((current) => current.filter((name) => known.has(name)))
+    }
   }, [])
 
   useEffect(() => { void refreshCatalogue().catch((e: unknown) => setError(String(e))) }, [refreshCatalogue])
@@ -211,7 +225,7 @@ export function MemexOkfTopicEntitySection() {
       let initial = resume && job?.id ? job : null
       while (!initial && !stopRequested.current) {
         try {
-          initial = await call('POST', { action: 'start' })
+          initial = await call('POST', { action: 'start', bundles: selectedBundles })
         } catch (e) {
           const seconds = (e as { retrySeconds?: number }).retrySeconds
           if (!seconds) throw e
@@ -236,7 +250,7 @@ export function MemexOkfTopicEntitySection() {
     try {
       const result = await call('POST', { action: 'apply', id: job.id, confirmation })
       setJob(result); setConfirmation('')
-      setMessage(`OKF source index saved (${result.sourceSummariesApplied ?? 0} summaries). Preparing Wiki Topic/Entity publication.`)
+      setMessage(`OKF source index merged (${result.sourceSummariesApplied ?? 0} scoped summaries). Preparing Wiki Topic/Entity publication.`)
       const updated = await call('GET')
       setJob(updated)
       publishStop.current = false
@@ -265,7 +279,7 @@ export function MemexOkfTopicEntitySection() {
       padding: 16, marginTop: 18, marginBottom: 24,
     }}>
       <h2 style={{ fontSize: 24 }}>OKF source-summary refresh</h2>
-      <p>Review <strong>every derived source-summary</strong> with sequential LLM calls to discover
+      <p>Review <strong>source summaries in the selected OKF bundle(s)</strong> with sequential LLM calls to discover
         Topics and Entities across the full evidence catalogue — including new concepts missing
         from the existing Wiki. Preview is read-only. Apply saves the OKF index and publishes NEW
         derived Topic/Entity pages to the maintained Wiki in checkpointed batches. Existing Wiki pages,
@@ -292,8 +306,56 @@ export function MemexOkfTopicEntitySection() {
         <h3 style={{ fontSize: 18 }}>Automated sequential source-summary review</h3>
         <p>Uses your signed-in HedgeDoc operator session and server-side Memex model settings.
           No browser token is required. Each batch reads four summaries, then classifies them with the LLM. After classification, a checkpointed verification pass checks unchanged source content before Apply.</p>
+        <div style={{ marginTop: 12, marginBottom: 12 }}>
+          <label htmlFor='okf-source-refresh-bundles'><strong>OKF bundle scope</strong></label>
+          <div style={{ margin: '6px 0', opacity: 0.78 }}>
+            Select one or more bundles. Preview and verification review only those
+            source summaries; Apply merges their classifications into the persistent
+            OKF source index and preserves all out-of-scope classifications.
+          </div>
+          <select
+            id='okf-source-refresh-bundles'
+            multiple
+            size={Math.min(10, Math.max(4, catalogue?.bundles?.length ?? 0))}
+            disabled={busy || !(catalogue?.bundles?.length)}
+            value={selectedBundles}
+            onChange={(event) =>
+              setSelectedBundles(
+                [...event.currentTarget.selectedOptions].map((option) => option.value)
+              )
+            }
+            style={{ minWidth: '360px', maxWidth: '100%', padding: 6 }}
+          >
+            {(catalogue?.bundles ?? []).map((bundle) => (
+              <option key={bundle.name} value={bundle.name}>
+                {bundle.name} ({bundle.count})
+              </option>
+            ))}
+          </select>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 8 }}>
+            <button
+              type='button'
+              disabled={busy || !(catalogue?.bundles?.length)}
+              onClick={() =>
+                setSelectedBundles((catalogue?.bundles ?? []).map((item) => item.name))
+              }
+            >
+              Select all bundles
+            </button>
+            <button
+              type='button'
+              disabled={busy || selectedBundles.length === 0}
+              onClick={() => setSelectedBundles([])}
+            >
+              Clear
+            </button>
+            <span style={{ opacity: 0.75, alignSelf: 'center' }}>
+              {selectedBundles.length}/{catalogue?.bundles?.length ?? 0} bundles selected
+            </span>
+          </div>
+        </div>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 12 }}>
-          <button type='button' disabled={busy} onClick={() => void generate(false)}>Generate sequential preview</button>
+          <button type='button' disabled={busy || selectedBundles.length === 0} onClick={() => void generate(false)}>Generate sequential preview</button>
           <button type='button' disabled={busy || !job?.id ||
             (job.state !== 'paused' && job.state !== 'running' && job.state !== 'verifying')}
             onClick={() => void generate(true)}>Resume preview</button>
@@ -315,6 +377,7 @@ export function MemexOkfTopicEntitySection() {
               `Rejected unsupported LLM candidates: ${job.rejectedCandidates ?? 0} (from ${(job.flaggedSummaries ?? []).length} source summaries)\n` +
               `Maintained Wiki pages: ${catalogue?.counts?.total ?? 0} derived pages\n` +
               `source-summary: ${catalogue?.counts?.sourceSummary ?? 0} · entity: ${catalogue?.counts?.entity ?? job.wikiEntities ?? 0} · topic: ${catalogue?.counts?.topic ?? job.wikiTopics ?? 0} · comparison: ${catalogue?.counts?.comparison ?? 0} · synthesis: ${catalogue?.counts?.synthesis ?? 0}\n` +
+              `Bundle scope: ${job.bundles?.length ? job.bundles.join(', ') : 'ALL'}\n` +
               `Model: ${job.model ?? '(unknown)'}\nState: ${job.state ?? 'unknown'}`
             : 'No source-summary refresh preview loaded.'}
         </pre>

@@ -17,6 +17,23 @@ interface TrailRefreshRequest {
   action?: unknown
   previewHash?: unknown
   confirmation?: unknown
+  bundles?: unknown
+}
+
+const normalizeBundles = (value: unknown): string[] => {
+  if (value === undefined) return []
+  if (!Array.isArray(value)) throw new Error('bundles must be an array')
+  const result: string[] = []
+  for (const raw of value) {
+    if (typeof raw !== 'string') throw new Error('bundle names must be strings')
+    const name = raw.trim()
+    if (!name || name.length > 120 || /[\r\n\x00-\x1f]/.test(name)) {
+      throw new Error('invalid bundle name')
+    }
+    if (!result.includes(name)) result.push(name)
+    if (result.length > 128) throw new Error('at most 128 bundles may be selected')
+  }
+  return result
 }
 
 export async function POST(request: NextRequest) {
@@ -37,6 +54,16 @@ export async function POST(request: NextRequest) {
 
   if (!action) {
     return new Response('action must be preview or apply\n', { status: 400 })
+  }
+
+  let bundles: string[] = []
+  try {
+    bundles = normalizeBundles(body.bundles)
+  } catch (error) {
+    return new Response(
+      `${error instanceof Error ? error.message : String(error)}\n`,
+      { status: 400 }
+    )
   }
 
   const previewHash =
@@ -66,6 +93,8 @@ export async function POST(request: NextRequest) {
 
   if (action === 'apply') {
     args.push('--preview-hash', previewHash, '--confirmation', 'APPLY')
+  } else {
+    for (const bundle of bundles) args.push('--bundle', bundle)
   }
 
   const encoder = new TextEncoder()

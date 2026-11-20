@@ -21,6 +21,7 @@ async function catalogue(): Promise<{
     synthesis: number
     total: number
   }
+  bundles: Array<{ name: string; count: number }>
 }> {
   const response = await fetch(MAINTAIN, { cache: 'no-store' })
   if (!response.ok) throw new Error(`Wiki catalogue HTTP ${response.status}`)
@@ -53,10 +54,24 @@ async function catalogue(): Promise<{
   counts.total = counts.sourceSummary + counts.entity + counts.topic +
     counts.comparison + counts.synthesis
 
+  const bundleCounts = new Map<string, number>()
+  for (const page of pages) {
+    if (!page || typeof page !== 'object') continue
+    const item = page as Record<string, unknown>
+    if (item.pageType !== 'source-summary' || typeof item.okfBundle !== 'string') continue
+    const name = item.okfBundle.trim()
+    if (!name) continue
+    bundleCounts.set(name, (bundleCounts.get(name) ?? 0) + 1)
+  }
+  const bundles = [...bundleCounts.entries()]
+    .map(([name, count]) => ({ name, count }))
+    .sort((left, right) => right.count - left.count || left.name.localeCompare(right.name))
+
   return {
     topics: known.filter((p) => p.pageType === 'topic'),
     entities: known.filter((p) => p.pageType === 'entity'),
     counts,
+    bundles,
   }
 }
 

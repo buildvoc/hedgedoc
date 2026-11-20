@@ -25,6 +25,7 @@ interface WikiIndexEntry {
   pageType: string
   title: string
   description: string
+  okfBundle?: string
 }
 
 // Short-lived, single-flight read cache shared by Wiki Query and Conversation.
@@ -67,6 +68,7 @@ interface WikiPageMutation {
   description?: unknown
   tags?: unknown
   sourceAliases?: unknown
+  okfBundle?: unknown
   sourcePages?: unknown
   sourceAnchor?: unknown
   benchmarkGoldGeneratorModel?: unknown
@@ -227,6 +229,25 @@ const normalizeBenchmarkGoldGeneratorModel = (
   return cleanText(value, 'benchmarkGoldGeneratorModel', 500)
 }
 
+const normalizeOkfBundle = (
+  value: unknown,
+  pageType: string,
+): string => {
+  if (value === undefined || value === '') return ''
+  if (pageType !== 'source-summary') {
+    throw new Error('okfBundle is supported only for source-summary pages')
+  }
+
+  const bundle = cleanText(value, 'okfBundle', 120)
+  if (
+    ['bundle 1', 'bundle 2', 'general', 'misc', 'miscellaneous', 'other', 'unassigned']
+      .includes(bundle.toLocaleLowerCase())
+  ) {
+    throw new Error('okfBundle must name a specific knowledge domain')
+  }
+  return bundle
+}
+
 const apiHeaders = (token: string): Record<string, string> => ({
   Authorization: `Bearer ${token}`,
 })
@@ -344,11 +365,20 @@ const parseWikiIndex = (markdown: string | null): WikiIndexEntry[] => {
 
     const alias = normalizeAlias(decodeURIComponent(match[2]))
     if (!alias) continue
+
+    const remainder = match[4].trim()
+    const bundleMatch = remainder.match(
+      /^(.*?)(?: — okf-bundle=`([^`]+)`)$/,
+    )
+    const description = bundleMatch ? bundleMatch[1].trim() : remainder
+    const okfBundle = bundleMatch?.[2]?.trim() ?? ''
+
     entries.push({
       title: match[1].trim(),
       alias,
       pageType: match[3].trim(),
-      description: match[4].trim(),
+      description,
+      ...(okfBundle ? { okfBundle } : {}),
     })
   }
 
@@ -369,8 +399,12 @@ const buildWikiIndex = (
   const rows = sorted.length
     ? sorted
         .map(
-          (entry) =>
-            `- [${markdownLinkTitle(entry.title)}](${HEDGEDOC_PUBLIC_BASE}/n/${entry.alias}) — \`${entry.pageType}\` — ${entry.description.replace(/\r?\n/g, ' ')}`,
+          (entry) => {
+            const bundle = entry.okfBundle
+              ? ` — okf-bundle=\`${entry.okfBundle.replace(/[\r\n`]/g, ' ')}\``
+              : ''
+            return `- [${markdownLinkTitle(entry.title)}](${HEDGEDOC_PUBLIC_BASE}/n/${entry.alias}) — \`${entry.pageType}\` — ${entry.description.replace(/\r?\n/g, ' ')}${bundle}`
+          },
         )
         .join('\n')
     : 'No derived wiki pages yet.'
@@ -384,6 +418,7 @@ const buildDerivedPage = (
   description: string,
   tags: string[],
   sourceAliases: string[],
+  okfBundle: string,
   body: string,
   sourcePages: number[],
   sourceAnchor: string,
@@ -397,6 +432,10 @@ const buildDerivedPage = (
         .join('\n')}`
     : 'sources: []'
   const tagLines = tags.map((tag) => `  - ${tag}`).join('\n')
+  const okfBundleMetadata =
+    pageType === 'source-summary' && okfBundle
+      ? `\nmemex_okf_bundle: ${yamlQuote(okfBundle)}`
+      : ''
   const sourcePageMetadata =
     pageType === 'source-summary' && sourcePages.length
       ? `\nmemex_source_pages: [${sourcePages.join(', ')}]`
@@ -410,7 +449,7 @@ const buildDerivedPage = (
       ? `\nmemex_benchmark_gold_generator_model: ${yamlQuote(benchmarkGoldGeneratorModel)}\nmemex_benchmark_role: "none"`
       : ''
 
-  return `---\ntype: document\nokf_type: Concept\ntitle: ${yamlQuote(title)}\ndescription: ${yamlQuote(description)}\ntags:\n${tagLines}\nstatus: workarea\n${sourceBlock}\nmemex_page_type: ${yamlQuote(pageType)}\nmemex_updated_at: ${yamlQuote(updatedAt)}\nmemex_change_provenance: ${yamlQuote(provenance)}${sourcePageMetadata}${sourceAnchorMetadata}${benchmarkMetadata}\n---\n\n${body.trim()}\n`
+  return `---\ntype: document\nokf_type: Concept\ntitle: ${yamlQuote(title)}\ndescription: ${yamlQuote(description)}\ntags:\n${tagLines}\nstatus: workarea\n${sourceBlock}\nmemex_page_type: ${yamlQuote(pageType)}\nmemex_updated_at: ${yamlQuote(updatedAt)}\nmemex_change_provenance: ${yamlQuote(provenance)}${okfBundleMetadata}${sourcePageMetadata}${sourceAnchorMetadata}${benchmarkMetadata}\n---\n\n${body.trim()}\n`
 }
 
 const assertDerivedWikiPage = (markdown: string, alias: string): void => {
@@ -602,6 +641,7 @@ export async function POST(request: NextRequest) {
 
       const description = cleanText(page.description, 'description', 500)
       const tags = normalizeTags(page.tags, pageType)
+      const okfBundle = normalizeOkfBundle(page.okfBundle, pageType)
       const sourcePages = normalizeSourcePages(page.sourcePages, pageType)
       const sourceAnchor = normalizeSourceAnchor(page.sourceAnchor, pageType)
       const benchmarkGoldGeneratorModel = normalizeBenchmarkGoldGeneratorModel(
@@ -623,6 +663,7 @@ export async function POST(request: NextRequest) {
         description,
         tags,
         sourceAliases,
+        okfBundle,
         normalizedBody,
         sourcePages,
         sourceAnchor,
@@ -636,6 +677,7 @@ export async function POST(request: NextRequest) {
         pageType,
         title,
         description,
+        okfBundle,
         sourceAliases,
         sourcePages,
         sourceAnchor,
@@ -701,6 +743,7 @@ export async function POST(request: NextRequest) {
         pageType: page.pageType,
         title: page.title,
         description: page.description,
+        okfBundle: page.okfBundle || undefined,
         created,
       })
     }
@@ -712,6 +755,7 @@ export async function POST(request: NextRequest) {
         pageType: page.pageType,
         title: page.title,
         description: page.description,
+        okfBundle: page.okfBundle || undefined,
       })
     }
 

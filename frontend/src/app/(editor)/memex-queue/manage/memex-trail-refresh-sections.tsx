@@ -1,8 +1,14 @@
 'use client'
 
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 import { MemexOkfTopicEntitySection } from '../../../../components/memex/memex-okf-topic-entity-section'
+
+type BundleOption = { name: string; count: number }
+type BundleCatalogue = {
+  bundles?: BundleOption[]
+  error?: string
+}
 
 const panelStyle = {
   border: '1px solid var(--bs-border-color, #dee2e6)',
@@ -37,6 +43,41 @@ export const MemexTrailRefreshSections = () => {
   const abortRef = useRef<AbortController | null>(null)
   const terminalRef = useRef<HTMLPreElement | null>(null)
 
+  const [bundleOptions, setBundleOptions] = useState<BundleOption[]>([])
+  const [selectedBundles, setSelectedBundles] = useState<string[]>([])
+  const [bundleError, setBundleError] = useState('')
+  const bundleInitRef = useRef(false)
+
+  useEffect(() => {
+    let cancelled = false
+    void (async () => {
+      try {
+        const response = await fetch('/memex-okf-topic-entity', { cache: 'no-store' })
+        const body = (await response.json()) as BundleCatalogue
+        if (!response.ok) throw new Error(body.error ?? `Bundle catalogue HTTP ${response.status}`)
+        if (cancelled) return
+        const options = Array.isArray(body.bundles) ? body.bundles : []
+        setBundleOptions(options)
+        if (!bundleInitRef.current) {
+          setSelectedBundles(options.map((item) => item.name))
+          bundleInitRef.current = true
+        } else {
+          const known = new Set(options.map((item) => item.name))
+          setSelectedBundles((current) => current.filter((name) => known.has(name)))
+        }
+      } catch (caught) {
+        if (!cancelled) setBundleError(caught instanceof Error ? caught.message : String(caught))
+      }
+    })()
+    return () => { cancelled = true }
+  }, [])
+
+  const changeBundleScope = (values: string[]) => {
+    setSelectedBundles(values)
+    setPreviewHash('')
+    setConfirmation('')
+  }
+
   const run = async (action: 'preview' | 'apply') => {
     if (running) return
 
@@ -69,7 +110,8 @@ export const MemexTrailRefreshSections = () => {
         body: JSON.stringify({
           action,
           previewHash: action === 'apply' ? previewHash : undefined,
-          confirmation: action === 'apply' ? confirmation : undefined
+          confirmation: action === 'apply' ? confirmation : undefined,
+          bundles: action === 'preview' ? selectedBundles : undefined
         })
       })
 
@@ -153,7 +195,7 @@ export const MemexTrailRefreshSections = () => {
       >
         <h2 style={{ marginBottom: '8px' }}>5. Memex Trail refresh</h2>
         <p style={{ margin: 0 }}>
-          Regenerate system trails from the current Memex source catalogue with the configured LLM.
+          Regenerate system trails from user-selected OKF bundle scopes with the configured LLM.
         </p>
       </header>
 
@@ -170,11 +212,61 @@ export const MemexTrailRefreshSections = () => {
       </section>
 
       <section style={panelStyle}>
+        <div style={{ marginBottom: '14px' }}>
+          <label htmlFor='trail-refresh-bundles'><strong>OKF bundle scope</strong></label>
+          <div style={{ margin: '6px 0', opacity: 0.78 }}>
+            Select one or more bundles. Only sources in those bundles are reviewed.
+            Existing trails containing any out-of-scope source are preserved.
+          </div>
+          <select
+            id='trail-refresh-bundles'
+            multiple
+            size={Math.min(10, Math.max(4, bundleOptions.length))}
+            disabled={running || bundleOptions.length === 0}
+            value={selectedBundles}
+            onChange={(event) =>
+              changeBundleScope(
+                [...event.currentTarget.selectedOptions].map((option) => option.value)
+              )
+            }
+            style={{ minWidth: '360px', maxWidth: '100%', padding: '6px' }}
+          >
+            {bundleOptions.map((bundle) => (
+              <option key={bundle.name} value={bundle.name}>
+                {bundle.name} ({bundle.count})
+              </option>
+            ))}
+          </select>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', marginTop: '8px' }}>
+            <button
+              type='button'
+              style={buttonStyle}
+              disabled={running || bundleOptions.length === 0}
+              onClick={() => changeBundleScope(bundleOptions.map((item) => item.name))}
+            >
+              Select all bundles
+            </button>
+            <button
+              type='button'
+              style={buttonStyle}
+              disabled={running || selectedBundles.length === 0}
+              onClick={() => changeBundleScope([])}
+            >
+              Clear
+            </button>
+            <span style={{ opacity: 0.75, alignSelf: 'center' }}>
+              {selectedBundles.length}/{bundleOptions.length} bundles selected
+            </span>
+          </div>
+          {bundleError ? (
+            <p role='alert' style={{ color: 'var(--bs-danger, #dc3545)' }}>{bundleError}</p>
+          ) : null}
+        </div>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center' }}>
           <button
             type='button'
             style={{ ...buttonStyle, fontWeight: 600 }}
-            disabled={running}
+            disabled={running || bundleOptions.length === 0 || selectedBundles.length === 0}
             onClick={() => void run('preview')}
           >
             {running && mode === 'preview' ? 'Reviewing sources…' : 'Generate sequential preview'}

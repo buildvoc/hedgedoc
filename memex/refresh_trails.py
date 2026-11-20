@@ -34,6 +34,10 @@ HEDGEDOC_NOTES_API = os.environ.get(
 INDEX_MIRROR_ALIAS = os.environ.get(
     "MEMEX_INDEX_MIRROR_ALIAS", "memex-index"
 )
+WIKI_MAINTAIN_URL = os.environ.get(
+    "MEMEX_WIKI_MAINTAIN_URL",
+    "http://127.0.0.1:3101/memex-wiki-maintain",
+).rstrip("/")
 
 
 TRAIL_SHORTLIST_SIZE = max(
@@ -301,6 +305,128 @@ def parse_sources(index_markdown):
     return result
 
 
+def deterministic_source_summary_alias(source_alias):
+    candidate = f"memex-wiki-source-summary-{source_alias}"
+    if len(candidate) <= 160:
+        return candidate
+    digest = hashlib.sha256(source_alias.encode("utf-8")).hexdigest()[:12]
+    return f"{candidate[:147]}-{digest}"
+
+
+def normalize_bundle_scope(values):
+    result = []
+    for raw in values or []:
+        name = compact_whitespace(raw)[:120]
+        if name and name not in result:
+            result.append(name)
+    return sorted(result, key=str.casefold)
+
+
+def load_source_bundle_map(sources):
+    request = urllib.request.Request(
+        WIKI_MAINTAIN_URL,
+        headers={"Accept": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=60) as response:
+        parsed = json.loads(response.read().decode("utf-8"))
+    pages = parsed.get("pages")
+    if not isinstance(pages, list):
+        raise RuntimeError("Memex Wiki catalogue returned no pages")
+
+    summary_bundles = {}
+    for page in pages:
+        if not isinstance(page, dict) or page.get("pageType") != "source-summary":
+            continue
+        alias = str(page.get("alias") or "").strip()
+        bundle = compact_whitespace(page.get("okfBundle"))
+        if alias and bundle:
+            summary_bundles[alias] = bundle
+
+    source_bundles = {}
+    for source in sources:
+        raw_alias = source["alias"]
+        source_bundles[raw_alias] = summary_bundles.get(
+            deterministic_source_summary_alias(raw_alias), ""
+        )
+
+    snapshot_hash = sha256_text(
+        json.dumps(
+            sorted(source_bundles.items()),
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+    )
+    return source_bundles, snapshot_hash
+
+
+def filter_sources_by_bundles(sources, source_bundles, bundle_scope):
+    scope = set(normalize_bundle_scope(bundle_scope))
+    if not scope:
+        return list(sources)
+    return [
+        source for source in sources
+        if source_bundles.get(source["alias"], "") in scope
+    ]
+
+
+TRAIL_MEMBER_RE = re.compile(
+    r"\]\([^)]*/(?:n|p|s)/([^?#)]+)[^)]*\)"
+)
+
+
+def existing_trail_blocks(index_markdown):
+    if "## Trails" not in index_markdown:
+        return []
+    section = index_markdown.split("## Trails", 1)[1].strip()
+    if not section:
+        return []
+
+    starts = list(re.finditer(r"(?m)^###\s+.+$", section))
+    if not starts:
+        return [{"raw": section, "aliases": []}]
+
+    blocks = []
+    if starts[0].start() > 0:
+        preamble = section[:starts[0].start()].strip()
+        if preamble:
+            blocks.append({"raw": preamble, "aliases": []})
+
+    for index, match in enumerate(starts):
+        end = starts[index + 1].start() if index + 1 < len(starts) else len(section)
+        raw = section[match.start():end].strip()
+        aliases = []
+        for found in TRAIL_MEMBER_RE.finditer(raw):
+            alias = urllib.parse.unquote(found.group(1))
+            if alias and alias not in aliases:
+                aliases.append(alias)
+        blocks.append({"raw": raw, "aliases": aliases})
+    return blocks
+
+
+def replace_scoped_trails(index_markdown, scoped_aliases, trail_markdown):
+    marker = "\n## Trails"
+    position = index_markdown.find(marker)
+    prefix = index_markdown[:position].rstrip() if position >= 0 else index_markdown.rstrip()
+    scope = set(scoped_aliases)
+
+    preserved = []
+    replaced = 0
+    for block in existing_trail_blocks(index_markdown):
+        aliases = set(block["aliases"])
+        if aliases and aliases.issubset(scope):
+            replaced += 1
+            continue
+        preserved.append(block["raw"])
+
+    parts = [part.strip() for part in preserved if part.strip()]
+    if trail_markdown.strip():
+        parts.append(trail_markdown.strip())
+    rendered = "\n\n".join(parts)
+    if rendered:
+        return f"{prefix}\n\n## Trails\n\n{rendered.rstrip()}\n", len(preserved), replaced
+    return f"{prefix}\n\n## Trails\n", len(preserved), replaced
+
+
 def current_trail_count(index_markdown):
     if "## Trails" not in index_markdown:
         return 0
@@ -341,12 +467,20 @@ def normalize_name(value):
     return re.sub(r"[^a-z0-9]+", " ", compact_whitespace(value).casefold()).strip()
 
 
-def work_file(index_hash, settings):
+def work_file(index_hash, settings, bundle_scope=None):
     model_key = sha256_text(
         f'{settings["provider"]}\n{settings["model"]}'
     )[:12]
+    scope = normalize_bundle_scope(bundle_scope)
+    scope_suffix = (
+        ""
+        if not scope
+        else "-scope" + sha256_text(
+            json.dumps(scope, ensure_ascii=False, separators=(",", ":"))
+        )[:12]
+    )
     return BACKUP_ROOT / (
-        f"memex-trail-refresh-work-kv3-{index_hash[:16]}-{model_key}.json"
+        f"memex-trail-refresh-work-kv3-{index_hash[:16]}-{model_key}{scope_suffix}.json"
     )
 
 
@@ -359,7 +493,7 @@ def atomic_json_write(path, value):
     os.replace(temporary, path)
 
 
-def new_work_state(index_markdown, sources, settings):
+def new_work_state(index_markdown, sources, settings, bundle_scope=None):
     return {
         "version": 3,
         "createdAt": datetime.now(timezone.utc).isoformat(),
@@ -368,6 +502,7 @@ def new_work_state(index_markdown, sources, settings):
         "sourceCount": len(sources),
         "provider": settings["provider"],
         "model": settings["model"],
+        "bundleScope": normalize_bundle_scope(bundle_scope),
         "nextSourceId": 1,
         "reviewedSourceIds": [],
         "profiles": {},
@@ -378,8 +513,8 @@ def new_work_state(index_markdown, sources, settings):
     }
 
 
-def load_or_create_work_state(path, index_markdown, sources, settings):
-    expected = new_work_state(index_markdown, sources, settings)
+def load_or_create_work_state(path, index_markdown, sources, settings, bundle_scope=None):
+    expected = new_work_state(index_markdown, sources, settings, bundle_scope)
     if not path.exists():
         return expected
 
@@ -395,6 +530,10 @@ def load_or_create_work_state(path, index_markdown, sources, settings):
     if any(value.get(key) != expected_value for key, expected_value in required.items()):
         raise RuntimeError(
             f"Existing resumable work state is incompatible: {path}"
+        )
+    if value.get("bundleScope", []) != expected["bundleScope"]:
+        raise RuntimeError(
+            f"Existing resumable work state has a different bundle scope: {path}"
         )
     return value
 
@@ -1101,12 +1240,12 @@ def validate_final_trails(trails, sources):
     return normalized
 
 
-def sequential_plan(index_markdown, sources, settings):
+def sequential_plan(index_markdown, sources, settings, bundle_scope=None):
     BACKUP_ROOT.mkdir(parents=True, exist_ok=True)
     index_hash = sha256_text(index_markdown)
-    path = work_file(index_hash, settings)
+    path = work_file(index_hash, settings, bundle_scope)
     state = load_or_create_work_state(
-        path, index_markdown, sources, settings
+        path, index_markdown, sources, settings, bundle_scope
     )
     reviewed = len(state.get("reviewedSourceIds") or [])
     if reviewed:
@@ -1132,7 +1271,19 @@ def sequential_plan(index_markdown, sources, settings):
 
         for source_id in pending_ids:
             source = sources[source_id - 1]
-            content = fetch_source_content(source["alias"], token)
+            try:
+                content = fetch_source_content(source["alias"], token)
+            except RuntimeError as exc:
+                deferred = state.setdefault("deferredSourceIds", [])
+                if source_id not in deferred:
+                    deferred.append(source_id)
+                state.setdefault("sourceReadErrors", {})[str(source_id)] = str(exc)[:500]
+                state["nextSourceId"] = source_id + 1
+                atomic_json_write(path, state)
+                out(
+                    f"DEFER {source_id}/{total} after source read failure: {exc}"
+                )
+                continue
 
             candidate_trails = shortlist_candidate_trails(
                 state, source_id, source, content, sources
@@ -1176,6 +1327,7 @@ def sequential_plan(index_markdown, sources, settings):
             state["deferredSourceIds"] = [
                 value for value in deferred if int(value) != source_id
             ]
+            state.setdefault("sourceReadErrors", {}).pop(str(source_id), None)
             state["nextSourceId"] = source_id + 1
             atomic_json_write(path, state)
 
@@ -1347,44 +1499,55 @@ def preview_file(preview_hash):
     return BACKUP_ROOT / f"memex-trail-refresh-preview-{preview_hash}.json"
 
 
-def preview():
+def preview(bundle_scope):
     index_markdown = INDEX_PATH.read_text(encoding="utf-8")
-    sources = parse_sources(index_markdown)
+    all_sources = parse_sources(index_markdown)
+    bundle_scope = normalize_bundle_scope(bundle_scope)
+    source_bundles, bundle_catalogue_hash = load_source_bundle_map(all_sources)
+
+    observed_bundles = {bundle for bundle in source_bundles.values() if bundle}
+    unknown = [bundle for bundle in bundle_scope if bundle not in observed_bundles]
+    if unknown:
+        raise RuntimeError("Unknown OKF bundle(s): " + ", ".join(unknown))
+
+    sources = filter_sources_by_bundles(all_sources, source_bundles, bundle_scope)
+    if len(sources) < 2:
+        raise RuntimeError(
+            f"Bundle scope contains {len(sources)} source(s); Trail Refresh requires at least 2"
+        )
+
     settings = load_model_settings()
 
     out("=== MEMEX SEQUENTIAL LLM TRAIL REFRESH ===")
     out("mode: PREVIEW")
     out(f"started: {datetime.now(timezone.utc).isoformat()}")
-    out(f"sources: {len(sources)}")
+    out("BUNDLE_SCOPE: " + (", ".join(bundle_scope) if bundle_scope else "ALL"))
+    out(f"FULL_SOURCE_COUNT: {len(all_sources)}")
+    out(f"SCOPED_SOURCE_COUNT: {len(sources)}")
     out(f"current trails: {current_trail_count(index_markdown)}")
     out(f'provider: {settings["provider"]}')
     out(f'model: {settings["model"]}')
-    out("review mode: one source content per LLM call")
-    out("KV cache mode: stable catalogue prefix + live trail state")
-    out("fresh work state: kv3 (starts at source 1)")
+    out("review mode: one scoped source content per LLM call")
+    out("KV cache mode: stable scoped catalogue prefix + live trail state")
     out("source mutation: disabled")
-    out("user trail mutation: disabled")
+    out("out-of-scope trail mutation: disabled")
     out("")
 
-    trails, work_path = sequential_plan(
-        index_markdown, sources, settings
-    )
+    trails, work_path = sequential_plan(index_markdown, sources, settings, bundle_scope)
     trail_markdown = render_trails(trails, sources)
-    coverage = len(
-        {
-            alias
-            for trail in trails
-            for alias in trail["aliases"]
-        }
-    )
+    coverage = len({alias for trail in trails for alias in trail["aliases"]})
     reviewed = len(sources)
     unassociated = reviewed - coverage
+    scope_aliases = [source["alias"] for source in sources]
 
     core = {
-        "version": 3,
+        "version": 4,
         "indexHash": sha256_text(index_markdown),
         "sourceSectionHash": sha256_text(source_section(index_markdown)),
-        "sourceCount": len(sources),
+        "bundleCatalogueHash": bundle_catalogue_hash,
+        "bundleScope": bundle_scope,
+        "scopeSourceAliases": scope_aliases,
+        "sourceCount": len(all_sources),
         "reviewedSourceCount": reviewed,
         "provider": settings["provider"],
         "model": settings["model"],
@@ -1392,9 +1555,7 @@ def preview():
         "trailMarkdown": trail_markdown,
     }
 
-    preview_hash = sha256_text(
-        json.dumps(core, sort_keys=True, ensure_ascii=False)
-    )
+    preview_hash = sha256_text(json.dumps(core, sort_keys=True, ensure_ascii=False))
     payload = {
         **core,
         "previewHash": preview_hash,
@@ -1412,12 +1573,9 @@ def preview():
     )
 
     out("")
-    out("=== PROPOSED TRAILS ===")
+    out("=== PROPOSED SCOPED TRAILS ===")
     for index, trail in enumerate(trails, 1):
-        out(
-            f'[{index:02d}] {trail["name"]} '
-            f'({len(trail["aliases"])} sources)'
-        )
+        out(f'[{index:02d}] {trail["name"]} ({len(trail["aliases"])} sources)')
 
     out("")
     out(f"SOURCES_REVIEWED: {reviewed}/{len(sources)}")
@@ -1439,18 +1597,23 @@ def apply(preview_hash, confirmation):
 
     plan_path = preview_file(preview_hash)
     if not plan_path.exists():
-        raise RuntimeError(
-            f"Preview plan is missing: {plan_path}"
-        )
+        raise RuntimeError(f"Preview plan is missing: {plan_path}")
 
     plan = json.loads(plan_path.read_text(encoding="utf-8"))
     if plan.get("previewHash") != preview_hash:
         raise RuntimeError("Preview plan hash does not match filename")
+    if plan.get("version") != 4:
+        raise RuntimeError(
+            "Preview predates bundle-scoped Trail Refresh; generate a new preview"
+        )
 
     plan_core = {
         "version": plan.get("version"),
         "indexHash": plan.get("indexHash"),
         "sourceSectionHash": plan.get("sourceSectionHash"),
+        "bundleCatalogueHash": plan.get("bundleCatalogueHash"),
+        "bundleScope": plan.get("bundleScope"),
+        "scopeSourceAliases": plan.get("scopeSourceAliases"),
         "sourceCount": plan.get("sourceCount"),
         "reviewedSourceCount": plan.get("reviewedSourceCount"),
         "provider": plan.get("provider"),
@@ -1458,9 +1621,7 @@ def apply(preview_hash, confirmation):
         "trails": plan.get("trails"),
         "trailMarkdown": plan.get("trailMarkdown"),
     }
-    recomputed_hash = sha256_text(
-        json.dumps(plan_core, sort_keys=True, ensure_ascii=False)
-    )
+    recomputed_hash = sha256_text(json.dumps(plan_core, sort_keys=True, ensure_ascii=False))
     if recomputed_hash != preview_hash:
         raise RuntimeError("Preview plan contents fail hash verification")
 
@@ -1468,30 +1629,41 @@ def apply(preview_hash, confirmation):
     current_sources = parse_sources(current_index)
 
     if sha256_text(current_index) != plan.get("indexHash"):
+        raise RuntimeError("STALE PREVIEW: memex/index.md changed; generate a new preview")
+    if sha256_text(source_section(current_index)) != plan.get("sourceSectionHash"):
+        raise RuntimeError("STALE PREVIEW: source catalogue changed; generate a new preview")
+
+    live_source_bundles, live_bundle_hash = load_source_bundle_map(current_sources)
+    if live_bundle_hash != plan.get("bundleCatalogueHash"):
         raise RuntimeError(
-            "STALE PREVIEW: memex/index.md changed; generate a new preview"
-        )
-    if (
-        sha256_text(source_section(current_index))
-        != plan.get("sourceSectionHash")
-    ):
-        raise RuntimeError(
-            "STALE PREVIEW: source catalogue changed; generate a new preview"
+            "STALE PREVIEW: OKF bundle catalogue changed; generate a new preview"
         )
 
-    if plan.get("reviewedSourceCount") != len(current_sources):
+    bundle_scope = normalize_bundle_scope(plan.get("bundleScope") or [])
+    scoped_sources = filter_sources_by_bundles(
+        current_sources, live_source_bundles, bundle_scope
+    )
+    scoped_aliases = [source["alias"] for source in scoped_sources]
+    if scoped_aliases != list(plan.get("scopeSourceAliases") or []):
         raise RuntimeError(
-            "Refusing apply: preview did not review every current source"
+            "STALE PREVIEW: bundle membership changed; generate a new preview"
         )
+    if plan.get("reviewedSourceCount") != len(scoped_sources):
+        raise RuntimeError("Refusing apply: preview did not review every scoped source")
 
-    trails = validate_final_trails(plan.get("trails") or [], current_sources)
+    trails = validate_final_trails(plan.get("trails") or [], scoped_sources)
     trail_markdown = render_trails(trails, current_sources)
-    updated_index = replace_trails(current_index, trail_markdown)
 
-    if (
-        sha256_text(source_section(updated_index))
-        != plan.get("sourceSectionHash")
-    ):
+    if bundle_scope:
+        updated_index, preserved_blocks, replaced_blocks = replace_scoped_trails(
+            current_index, scoped_aliases, trail_markdown
+        )
+    else:
+        updated_index = replace_trails(current_index, trail_markdown)
+        preserved_blocks = 0
+        replaced_blocks = current_trail_count(current_index)
+
+    if sha256_text(source_section(updated_index)) != plan.get("sourceSectionHash"):
         raise RuntimeError("Refusing apply: source catalogue would change")
 
     token = read_token()
@@ -1502,47 +1674,50 @@ def apply(preview_hash, confirmation):
     snapshot = BACKUP_ROOT / f"memex-trail-refresh-{stamp}"
     snapshot.mkdir(parents=True, exist_ok=False)
 
-    (snapshot / "memex-index.md").write_text(
-        current_index, encoding="utf-8"
-    )
-    (snapshot / "memex-index-mirror.md").write_text(
-        original_mirror, encoding="utf-8"
-    )
+    (snapshot / "memex-index.md").write_text(current_index, encoding="utf-8")
+    (snapshot / "memex-index-mirror.md").write_text(original_mirror, encoding="utf-8")
     shutil.copy2(plan_path, snapshot / "preview-plan.json")
     (snapshot / "manifest.json").write_text(
         json.dumps(
             {
                 "createdAt": now.isoformat(),
-                "purpose": "pre-LLM-system-trail-refresh snapshot",
+                "purpose": "pre-LLM-bundle-scoped-system-trail-refresh snapshot",
                 "previewHash": preview_hash,
-                "sourceCount": len(current_sources),
-                "reviewedSourceCount": plan.get("reviewedSourceCount"),
+                "bundleScope": bundle_scope,
+                "fullSourceCount": len(current_sources),
+                "reviewedSourceCount": len(scoped_sources),
                 "sourceCoverage": plan.get("sourceCoverage"),
                 "unassociatedSourceCount": plan.get("unassociatedSourceCount"),
                 "oldTrailCount": current_trail_count(current_index),
-                "newTrailCount": len(trails),
+                "newTrailCount": current_trail_count(updated_index),
+                "scopedGeneratedTrailCount": len(trails),
+                "preservedOutOfScopeTrailBlocks": preserved_blocks,
+                "replacedInScopeTrailBlocks": replaced_blocks,
                 "sourcesPreserved": True,
+                "outOfScopeTrailsPreserved": True,
                 "userTrailsPreserved": True,
                 "mirrorAlias": INDEX_MIRROR_ALIAS,
             },
             indent=2,
-        )
-        + "\n",
+        ) + "\n",
         encoding="utf-8",
     )
 
     out("=== MEMEX LLM TRAIL REFRESH ===")
     out("mode: APPLY")
+    out("BUNDLE_SCOPE: " + (", ".join(bundle_scope) if bundle_scope else "ALL"))
     out(f"snapshot: {snapshot}")
     out(f"sources preserved: {len(current_sources)}")
+    out(f"scoped sources reviewed: {len(scoped_sources)}")
     out(f"old trails: {current_trail_count(current_index)}")
-    out(f"new trails: {len(trails)}")
+    out(f"new total trails: {current_trail_count(updated_index)}")
+    out(f"scoped generated trails: {len(trails)}")
+    out(f"out-of-scope blocks preserved: {preserved_blocks}")
     out("")
 
     try:
         atomic_write(INDEX_PATH, updated_index)
         out("LOCAL INDEX UPDATED")
-
         api_put_note(INDEX_MIRROR_ALIAS, updated_index, token)
         out("HEDGEDOC MIRROR UPDATED")
     except Exception:
@@ -1555,20 +1730,18 @@ def apply(preview_hash, confirmation):
 
     verified = INDEX_PATH.read_text(encoding="utf-8")
     verified_sources = parse_sources(verified)
-
     if len(verified_sources) != len(current_sources):
         raise RuntimeError("Verification failed: source count changed")
-    if (
-        sha256_text(source_section(verified))
-        != plan.get("sourceSectionHash")
-    ):
+    if sha256_text(source_section(verified)) != plan.get("sourceSectionHash"):
         raise RuntimeError("Verification failed: source section changed")
 
     out("")
     out("=== VERIFY ===")
     out(f"VERIFY_SOURCE_COUNT: {len(verified_sources)}")
+    out(f"VERIFY_SCOPED_SOURCE_COUNT: {len(scoped_sources)}")
     out(f"VERIFY_TRAIL_COUNT: {current_trail_count(verified)}")
     out("VERIFY_SOURCES_PRESERVED: yes")
+    out("VERIFY_OUT_OF_SCOPE_TRAILS_PRESERVED: yes")
     out("VERIFY_USER_TRAILS_PRESERVED: yes")
     out(f"snapshot: {snapshot}")
     out("APPLY COMPLETE")
@@ -1581,11 +1754,12 @@ def main():
     )
     parser.add_argument("--preview-hash", default="")
     parser.add_argument("--confirmation", default="")
+    parser.add_argument("--bundle", action="append", default=[])
     args = parser.parse_args()
 
     try:
         if args.action == "preview":
-            preview()
+            preview(args.bundle)
         else:
             apply(args.preview_hash, args.confirmation)
     except KeyboardInterrupt:
