@@ -763,7 +763,7 @@ def validate_source_decision(value, existing_trails):
     }
 
 
-def source_review_prompt(
+def _memex_original_source_review_prompt(
     source_id, source, source_content, trail_context, cache_anchor, total
 ):
     return f"""Review exactly one Memex source and update semantic trail candidates.
@@ -799,9 +799,6 @@ Rules:
 
 END STATIC CACHE ANCHOR
 
-CANDIDATE TRAIL SHORTLIST (live, may change every source):
-{trail_context}
-
 SOURCE {source_id} OF {total}
 TITLE:
 {source["title"]}
@@ -811,7 +808,27 @@ INDEX SUMMARY:
 
 SOURCE CONTENT (current source only):
 {source_content}
+
+CANDIDATE TRAIL SHORTLIST (live, may change every source):
+{trail_context}
 """
+
+
+# MEMEX_PREFIX_KV_V1: keep the source-specific token prefix independent of catalogue order.
+def source_review_prompt(source_id, source, source_content, trail_context, cache_anchor, total):
+    probe = _memex_original_source_review_prompt(1, {'title':'TITLE_SENTINEL','summary':'SUMMARY_SENTINEL'},
+                                                  'BODY_SENTINEL','TRAIL_SENTINEL','ANCHOR_SENTINEL',90)
+    if probe.count('ANCHOR_SENTINEL') != 1:
+        raise RuntimeError('Unexpected original source review template')
+    rules = probe.split('ANCHOR_SENTINEL',1)[0]
+    if not rules.rstrip().endswith('JSON only.'):
+        raise RuntimeError('Unexpected source review instructions')
+    return (rules+'TITLE:\n'+source['title']+'\n\nSOURCE CONTENT (current source only):\n'+source_content+
+            '\n\nMEMEX LIVE REVIEW CONTEXT\nSOURCE '+str(source_id)+' OF '+str(total)+'\nINDEX SUMMARY:\n'+
+            (source['summary'] or '(none)')+'\n\n'+cache_anchor+'\n\nEND STATIC CACHE ANCHOR\n\n'+
+            'CANDIDATE TRAIL SHORTLIST (live, may change every source):\n'+trail_context+'\n')
+
+
 
 
 def escape_control_chars_in_json_strings(value):
@@ -1291,7 +1308,7 @@ def sequential_plan(index_markdown, sources, settings, bundle_scope=None):
             trail_context = compact_review_trail_context(
                 candidate_trails, TRAIL_SHORTLIST_CONTEXT_CHARS
             )
-            overhead = 6500 + len(cache_anchor) + len(trail_context)
+            overhead = 6500 + TRAIL_CACHE_ANCHOR_CHARS + TRAIL_SHORTLIST_CONTEXT_CHARS
             content_budget = max(
                 10000,
                 settings["maxPromptChars"] - overhead,

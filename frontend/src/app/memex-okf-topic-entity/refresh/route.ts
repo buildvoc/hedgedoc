@@ -1,3 +1,4 @@
+import { conceptNameProblem, okfConceptAccepted } from '../_concept_validation'
 import { createHash, randomBytes } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
@@ -57,6 +58,86 @@ type Page = {
   rawAliases: string[]
   excerpt: string
 }
+// MEMEX_OKF_PREFIX_V1: independent source-summary prefix, live catalogue appended.
+type OkfKvStats = { saved: number; restored: number; prefixTokens: number; promptTokens: number }
+const emptyKv = (): OkfKvStats => ({ saved: 0, restored: 0, prefixTokens: 0, promptTokens: 0 })
+const OKF_KV_PROXY = 'http://192.168.1.99:18081'
+const OKF_KV_SERVER = 'http://192.168.1.99:8080'
+const OKF_KV_MODEL = 'memex-gemma4-26b-q4km-v1'
+const OKF_KV_BOUNDARY = '\n\nMEMEX OKF LIVE CATALOGUE\n'
+
+type OkfSettings = Awaited<ReturnType<typeof readMemexModelSettings>>
+function checkKvSettings(settings: OkfSettings) {
+  const base = settings.baseUrl.replace(/\/+$/, '')
+  const allowedBases = [OKF_KV_SERVER + '/v1', 'http://192.168.1.99:8090/memex/v1', OKF_KV_PROXY + '/v1']
+  const allowedModels = [OKF_KV_MODEL, 'memex', 'gemma4-26b-standalone.gguf',
+    '/data/projects/llama.cpp/models/gemma4-26b-standalone.gguf',
+    'google_gemma-4-26B-A4B-it-Q4_K_M.gguf',
+    '/data/projects/llama.cpp/models/google_gemma-4-26B-A4B-it-Q4_K_M.gguf']
+  if (settings.provider !== 'llamacpp' || !allowedBases.includes(base) || !allowedModels.includes(settings.defaultModel)) {
+    throw new Error('OKF KV requires the configured G5 Gemma 4 llama.cpp route; disable KV explicitly to use another model')
+  }
+}
+async function kvJson(base: string, path: string, body?: Record<string, unknown>, timeout = 20000): Promise<Record<string, unknown>> {
+  const response = await fetch(base + path, {
+    cache: 'no-store', signal: AbortSignal.timeout(timeout),
+    ...(body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}),
+  })
+  if (!response.ok) throw new Error(`OKF KV ${path} HTTP ${response.status}: ${(await response.text()).slice(0, 300)}`)
+  const data: unknown = await response.json()
+  if (!isObj(data)) throw new Error(`Invalid OKF KV response: ${path}`)
+  return data
+}
+async function okfKvCapability() {
+  const cap = await kvJson(OKF_KV_PROXY, '/memex/prefix-capability')
+  if (cap.immutable_prefix !== true || cap.okf_prefix !== true) throw new Error('Install G5 OKF namespace patch first')
+}
+async function okfKvStatus() {
+  await okfKvCapability()
+  const data = await kvJson(OKF_KV_PROXY, '/status')
+  if (!Array.isArray(data.sessions) || typeof data.total_size_bytes !== 'number' || typeof data.max_cache_size_bytes !== 'number') {
+    throw new Error('Invalid G5 KV registry')
+  }
+  const entries = data.sessions.filter((row: unknown) => isObj(row) && row.frontend === 'default' &&
+    row.model === OKF_KV_MODEL && typeof row.session === 'string' && row.session.startsWith('memex-okf-prefix-v1-') &&
+    typeof row.n_saved === 'number' && row.n_saved > 0 && typeof row.size_bytes === 'number' && row.size_bytes > 0)
+  return { prefixes: entries.length, storedGiB: data.total_size_bytes / 2 ** 30, limitGiB: data.max_cache_size_bytes / 2 ** 30 }
+}
+async function okfKvComplete(settings: OkfSettings, prompt: string, alias: string, kv: OkfKvStats): Promise<string> {
+  checkKvSettings(settings)
+  const template = await kvJson(OKF_KV_SERVER, '/apply-template', { messages: [{ role: 'user', content: prompt }] })
+  const rendered = template.prompt
+  if (typeof rendered !== 'string' || rendered.split(OKF_KV_BOUNDARY).length !== 2) throw new Error('Invalid OKF rendered prefix boundary')
+  const tokenize = async (content: string): Promise<number[]> => {
+    const result = await kvJson(OKF_KV_SERVER, '/tokenize', { content, add_special: true, parse_special: true })
+    if (!Array.isArray(result.tokens) || !result.tokens.length || !result.tokens.every((t: unknown) => typeof t === 'number' && Number.isInteger(t) && t >= 0)) {
+      throw new Error('Invalid OKF token IDs')
+    }
+    return result.tokens as number[]
+  }
+  const full = await tokenize(rendered)
+  const prefix = await tokenize(rendered.split(OKF_KV_BOUNDARY)[0])
+  let n = 0
+  while (n < prefix.length && n < full.length && prefix[n] === full[n]) n++
+  if (n <= 0 || n >= full.length || n < prefix.length - 4 || full.length + 6144 >= Math.min(settings.numCtx, 98304)) {
+    throw new Error('Unstable OKF prefix boundary or context too long')
+  }
+  const session = 'memex-okf-prefix-v1-' + sha(JSON.stringify(full.slice(0, n)))
+  const result = await kvJson(OKF_KV_PROXY, '/memex/prefix-review', {
+    namespace: 'okf', model: OKF_KV_MODEL, prompt: full, prefix_tokens: n, n_predict: 6144, temperature: 0.1,
+  }, Math.max(settings.timeoutSeconds, 1200) * 1000)
+  const info = result.memex_kv
+  if (!isObj(info) || info.session !== session || info.prefix_tokens !== n || info.cached_tokens !== n ||
+      info.prompt_tokens !== full.length || (info.previous !== 'PRESENT' && info.previous !== 'MISSING') ||
+      typeof result.content !== 'string' || !result.content.trim()) throw new Error('OKF KV exact prefix verification failed')
+  if (info.previous === 'PRESENT') kv.restored++
+  else kv.saved++
+  kv.prefixTokens += n
+  kv.promptTokens += full.length
+  console.info(`MEMEX OKF KV ${alias} ${info.previous} prefix=${n} prefix_reuse=100.0% full_prompt=${full.length}`)
+  return result.content
+}
+
 type Job = {
   version: 3
   id: string
@@ -79,6 +160,8 @@ type Job = {
   flaggedSummaries?: string[]
   bundles?: string[]
   bundleCatalogueHash?: string
+  kvEnabled?: boolean
+  kvStats?: OkfKvStats
 }
 
 // Only serializes this process's refresh requests. Disk snapshots still prevent
@@ -362,7 +445,8 @@ function cleanEvidence(raw: unknown, excerpt: string): {
     if (names.has(canonical(name))) continue
     // A model assertion is NEVER accepted unless the quote is actually in
     // this source summary, independent of confidence.
-    if (!source.includes(canonical(quote)) || confidence < 0.70) {
+    if (!source.includes(canonical(quote)) || confidence < 0.70 ||
+        !okfConceptAccepted({ name, quote })) {
       rejected++
       continue
     }
@@ -419,7 +503,7 @@ function boundedExistingCatalogue(summaries: Page[], topics: Page[], entities: P
       ['topics', rankedTopics], ['entities', rankedEntities],
     ] as const) {
       const page = ranked[i]
-      if (!page) continue
+      if (!page || conceptNameProblem(page.title)) continue
       const entry = { title: page.title, alias: page.alias }
       const candidate = { ...existing, [key]: [...existing[key], entry] }
       if (JSON.stringify(candidate).length <= OKF_EXISTING_CATALOGUE_PROMPT_CHARS) {
@@ -430,7 +514,7 @@ function boundedExistingCatalogue(summaries: Page[], topics: Page[], entities: P
   return existing
 }
 
-async function evaluateBatch(summaries: Page[], topics: Page[], entities: Page[]): Promise<{
+async function evaluateBatch(summaries: Page[], topics: Page[], entities: Page[], kv?: OkfKvStats): Promise<{
   decisions: ClassifiedSummary[]
   rejectedCandidates: number
   flaggedSummaries: string[]
@@ -462,8 +546,8 @@ Return only valid JSON: {"reviews":[{"alias":"exact source-summary alias",
 "entities":[{"name":"named entity","quote":"exact excerpt substring","confidence":0.0}]}]}.
 One review for EVERY supplied alias, even with empty arrays. At most 4 topics and 4 entities per source.
 Confidence in [0,1]. Use high precision, no broad generic grouping, no canonical associated_with changes.
-Existing catalogue: ${JSON.stringify(existing)}
-Source summaries: ${JSON.stringify(payloadSummaries)}`
+${kv ? `Source summaries: ${JSON.stringify(payloadSummaries)}${OKF_KV_BOUNDARY}Existing catalogue: ${JSON.stringify(existing)}` : `Existing catalogue: ${JSON.stringify(existing)}
+Source summaries: ${JSON.stringify(payloadSummaries)}`}`
   const promptBudget = Math.min(settings.maxPromptChars, 65000)
   console.info('MEMEX OKF source-summary prompt',
     `chars=${prompt.length}`, `budget=${promptBudget}`,
@@ -472,30 +556,36 @@ Source summaries: ${JSON.stringify(payloadSummaries)}`
   if (prompt.length > promptBudget) {
     throw new Error('Source-summary prompt exceeds configured Memex model budget')
   }
-  const base = settings.baseUrl.replace(/\/+$/, '')
-  const endpoint = settings.provider === 'ollama' ? `${base}/api/chat` : `${base}/chat/completions`
-  const requestBody = settings.provider === 'ollama' ? {
-    model: settings.defaultModel, stream: false, format: 'json',
-    messages: [{ role: 'user', content: prompt }],
-    options: { temperature: 0.1, num_ctx: settings.numCtx },
-  } : {
-    model: settings.defaultModel, stream: false, temperature: 0.1,
-    response_format: { type: 'json_object' },
-    max_tokens: 6144, reasoning_effort: 'none', id_slot: 0,
-    cache_prompt: settings.llamacppCachePrompt,
-    messages: [{ role: 'user', content: prompt }],
+  let content: unknown
+  if (kv) {
+    if (summaries.length !== 1) throw new Error('OKF KV requires one summary per inference')
+    content = await okfKvComplete(settings, prompt, summaries[0].alias, kv)
+  } else {
+    const base = settings.baseUrl.replace(/\/+$/, '')
+    const endpoint = settings.provider === 'ollama' ? `${base}/api/chat` : `${base}/chat/completions`
+    const requestBody = settings.provider === 'ollama' ? {
+      model: settings.defaultModel, stream: false, format: 'json',
+      messages: [{ role: 'user', content: prompt }],
+      options: { temperature: 0.1, num_ctx: settings.numCtx },
+    } : {
+      model: settings.defaultModel, stream: false, temperature: 0.1,
+      response_format: { type: 'json_object' },
+      max_tokens: 6144, reasoning_effort: 'none', id_slot: 0,
+      cache_prompt: settings.llamacppCachePrompt,
+      messages: [{ role: 'user', content: prompt }],
+    }
+    const response = await fetch(endpoint, {
+      method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(requestBody), signal: AbortSignal.timeout(settings.timeoutSeconds * 1000),
+    })
+    if (!response.ok) throw new Error(`LLM HTTP ${response.status}: ${(await response.text()).slice(0, 250)}`)
+    const outer: unknown = await response.json()
+    if (!isObj(outer)) throw new Error('Invalid LLM response envelope')
+    content = settings.provider === 'ollama'
+      ? (isObj(outer.message) ? outer.message.content : undefined)
+      : (Array.isArray(outer.choices) && isObj(outer.choices[0]) &&
+          isObj(outer.choices[0].message) ? outer.choices[0].message.content : undefined)
   }
-  const response = await fetch(endpoint, {
-    method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(requestBody), signal: AbortSignal.timeout(settings.timeoutSeconds * 1000),
-  })
-  if (!response.ok) throw new Error(`LLM HTTP ${response.status}: ${(await response.text()).slice(0, 250)}`)
-  const outer: unknown = await response.json()
-  if (!isObj(outer)) throw new Error('Invalid LLM response envelope')
-  const content = settings.provider === 'ollama'
-    ? (isObj(outer.message) ? outer.message.content : undefined)
-    : (Array.isArray(outer.choices) && isObj(outer.choices[0]) &&
-        isObj(outer.choices[0].message) ? outer.choices[0].message.content : undefined)
   if (typeof content !== 'string') throw new ModelOutputError('LLM returned no classification content')
   const json = modelJson(content)
   // Single-source output can be safely associated with the only source, even
@@ -539,14 +629,14 @@ Source summaries: ${JSON.stringify(payloadSummaries)}`
 
 // Retry only malformed output (not HTTP/API failures), one source at a time.
 // The batch commits only when every source returns an explicit, valid verdict.
-async function evaluateSingle(summary: Page[], topics: Page[], entities: Page[]): Promise<{
+async function evaluateSingle(summary: Page[], topics: Page[], entities: Page[], kv?: OkfKvStats): Promise<{
   decisions: ClassifiedSummary[]
   rejectedCandidates: number
   flaggedSummaries: string[]
 }> {
   let last = ''
   for (let attempt = 0; attempt < 3; attempt++) {
-    try { return await evaluateBatch(summary, topics, entities) }
+    try { return await evaluateBatch(summary, topics, entities, kv) }
     catch (error) {
       if (!(error instanceof ModelOutputError)) throw error
       last = error.message
@@ -557,12 +647,25 @@ async function evaluateSingle(summary: Page[], topics: Page[], entities: Page[])
   )
 }
 
-async function evaluate(summaries: Page[], topics: Page[], entities: Page[]): Promise<{
+async function evaluate(summaries: Page[], topics: Page[], entities: Page[], kv?: OkfKvStats): Promise<{
   decisions: ClassifiedSummary[]
   rejectedCandidates: number
   flaggedSummaries: string[]
 }> {
-  if (summaries.length === 1) return evaluateSingle(summaries, topics, entities)
+  if (summaries.length === 1) return evaluateSingle(summaries, topics, entities, kv)
+  if (kv) {
+    // Defensive handling: KV inference is always one source at a time.
+    const decisions: ClassifiedSummary[] = []
+    const flaggedSummaries: string[] = []
+    let rejectedCandidates = 0
+    for (const summary of summaries) {
+      const result = await evaluateSingle([summary], topics, entities, kv)
+      decisions.push(...result.decisions)
+      rejectedCandidates += result.rejectedCandidates
+      flaggedSummaries.push(...result.flaggedSummaries)
+    }
+    return { decisions, rejectedCandidates, flaggedSummaries }
+  }
   try { return await evaluateBatch(summaries, topics, entities) }
   catch (error) {
     if (!(error instanceof ModelOutputError)) throw error
@@ -588,6 +691,7 @@ function publicJob(job: Job | null) {
     reviews: job.decisions.length, sourceSummaries: job.summaries.length,
     wikiTopics: job.topics.length, wikiEntities: job.entities.length,
     model: job.model, provider: job.provider,
+    kvEnabled: job.kvEnabled === true, kvStats: job.kvStats,
     bundles: job.bundles ?? [],
     rejectedCandidates: job.rejectedCandidates ?? 0,
     flaggedSummaries: job.flaggedSummaries ?? [],
@@ -638,6 +742,7 @@ export async function POST(request: NextRequest) {
   } catch { return NextResponse.json({ error: 'Invalid JSON' }, { status: 400 }) }
   try {
     const result = await exclusive(async () => {
+      if (input.action === 'kv-status') return { available: false, kvRegistry: await okfKvStatus() }
       if (input.action === 'start') {
         const [pages, saved, settings] = await Promise.all([
           catalogue(), readSourceIndex(), readMemexModelSettings(),
@@ -649,14 +754,17 @@ export async function POST(request: NextRequest) {
           ? pages.summaries.filter((page) => scope.has(page.okfBundle))
           : pages.summaries
         if (!summaries.length) throw new Error('Selected OKF bundle scope contains no source summaries')
+        const kvEnabled = input.kvEnabled === true || (input.kvEnabled !== false && settings.provider === 'llamacpp')
+        if (kvEnabled) { checkKvSettings(settings); await okfKvCapability() }
         const now = new Date().toISOString()
         const job: Job = { version: 3, id: randomBytes(16).toString('hex'),
           createdAt: now, updatedAt: now, state: 'running',
           model: settings.defaultModel, provider: settings.provider,
+          kvEnabled, ...(kvEnabled ? { kvStats: emptyKv() } : {}),
           snapshotHash: '', registryHash: registryHash(pages), verified: 0,
           expectedIndexRevision: saved.revision,
           summaries, topics: pages.topics, entities: pages.entities,
-          step: 0, totalSteps: Math.ceil(summaries.length / CHUNK), decisions: [],
+          step: 0, totalSteps: Math.ceil(summaries.length / (kvEnabled ? 1 : CHUNK)), decisions: [],
           rejectedCandidates: 0, flaggedSummaries: [],
           bundles, bundleCatalogueHash: bundleCatalogueHash(pages.summaries),
         }
@@ -671,11 +779,22 @@ export async function POST(request: NextRequest) {
           if (job.step >= job.totalSteps) throw new Error('No remaining source summaries')
           // Just four reads per LLM batch, like the existing Trail workflow.
           // A 429 keeps the last successfully saved batch intact.
-          const offset = job.step * CHUNK
-          const entries = job.summaries.slice(offset, offset + CHUNK)
+          const chunk = job.kvEnabled ? 1 : CHUNK
+          const offset = job.step * chunk
+          const entries = job.summaries.slice(offset, offset + chunk)
           const pages: Page[] = []
           for (const entry of entries) pages.push(await completePage(entry))
-          const batch = await evaluate(pages, job.topics, job.entities)
+          const kv = job.kvEnabled ? emptyKv() : undefined
+          if (kv) {
+            const settings = await readMemexModelSettings()
+            if (settings.defaultModel !== job.model || settings.provider !== job.provider) throw new Error('STALE_PREVIEW: OKF model changed')
+          }
+          const batch = await evaluate(pages, job.topics, job.entities, kv)
+          if (kv) {
+            const prior = job.kvStats ?? emptyKv()
+            job.kvStats = { saved: prior.saved + kv.saved, restored: prior.restored + kv.restored,
+              prefixTokens: prior.prefixTokens + kv.prefixTokens, promptTokens: prior.promptTokens + kv.promptTokens }
+          }
           job.summaries.splice(offset, pages.length, ...pages)
           job.decisions.push(...batch.decisions)
           job.rejectedCandidates = (job.rejectedCandidates ?? 0) + batch.rejectedCandidates
@@ -753,6 +872,8 @@ export async function POST(request: NextRequest) {
           ? stored.index.summaries.filter((summary) => !scopedAliases.has(summary.alias))
           : []
         const mergedSummaries = [...preserved, ...job.decisions]
+          .map((summary) => ({ ...summary, topics: summary.topics.filter(okfConceptAccepted),
+            entities: summary.entities.filter(okfConceptAccepted) }))
           .sort((left, right) => left.alias.localeCompare(right.alias))
         const next: SourceIndex = {
           version: 1, updatedAt: new Date().toISOString(),

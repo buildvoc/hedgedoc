@@ -291,6 +291,45 @@ const titleAcronym = (title: string): string => {
   return terms.map((term) => term[0]).join('')
 }
 
+const legacyLexicalFallback = (
+  question: string,
+  history: ChatTurn[],
+  catalogue: WikiIndexEntry[],
+): string[] => {
+  const searchText = [
+    ...history.slice(-4).map((turn) => turn.content),
+    question,
+  ].join(' ')
+
+  const terms = [
+    ...new Set(
+      searchText
+        .toLowerCase()
+        .split(/[^a-z0-9]+/)
+        .filter((term) => term.length >= 3),
+    ),
+  ]
+
+  const scored = catalogue
+    .map((page) => {
+      const haystack =
+        `${page.title} ${page.description} ${page.pageType} ${page.alias}`.toLowerCase()
+      const score = terms.reduce(
+        (sum, term) => sum + (haystack.includes(term) ? 1 : 0),
+        0,
+      )
+      return { alias: page.alias, score }
+    })
+    .filter((item) => item.score > 0)
+    .sort((a, b) => b.score - a.score || a.alias.localeCompare(b.alias))
+    .slice(0, MAX_QUERY_PAGES)
+    .map((item) => item.alias)
+
+  return scored.length
+    ? scored
+    : catalogue.slice(0, MAX_QUERY_PAGES).map((page) => page.alias)
+}
+
 const lexicalFallback = (
   question: string,
   history: ChatTurn[],
@@ -679,9 +718,7 @@ const searchWiki = async (
     .slice(0, MAX_QUERY_PAGES)
 
   if (aliases.length === 0) {
-    throw new Error(
-      'No relevant maintained wiki pages matched this query',
-    )
+    aliases.push(...legacyLexicalFallback(question, history, catalogue))
   }
 
   const retrieval =

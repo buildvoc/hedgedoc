@@ -1,3 +1,4 @@
+import { okfConceptAccepted } from './_concept_validation'
 import { createHash, randomUUID } from 'node:crypto'
 import { copyFile, mkdir, open, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
@@ -89,9 +90,11 @@ export function aggregate(summaries: ClassifiedSummary[]): {
         table.set(k, group)
       }
     }
-    feed(summary.topics, topics)
-    feed(summary.entities, entities)
-    for (const topic of summary.topics) for (const entity of summary.entities) {
+    const validTopics = summary.topics.filter(okfConceptAccepted)
+    const validEntities = summary.entities.filter(okfConceptAccepted)
+    feed(validTopics, topics)
+    feed(validEntities, entities)
+    for (const topic of validTopics) for (const entity of validEntities) {
       const k = `${key(topic.name)}\u0000${key(entity.name)}`
       const pair = cooccurrences.get(k) ?? {
         topic: topic.name, entity: entity.name, count: 0, summaries: [],

@@ -270,7 +270,7 @@ const fetchNote = async (
     if (response.status === 429) {
       const retryAfter = response.headers.get('retry-after')
       const seconds = retryAfter === null ? NaN : Number(retryAfter)
-      if (attempt === 0 && Number.isFinite(seconds) && seconds >= 0 && seconds <= 30) {
+      if (attempt === 0 && Number.isFinite(seconds) && seconds >= 0 && seconds <= 60) {
         await new Promise<void>((resolve) => setTimeout(resolve, seconds * 1000 + 250))
         continue
       }
@@ -592,6 +592,8 @@ export async function POST(request: NextRequest) {
       240,
     )
 
+    // MEMEX_OKF_PUBLICATION_ALIAS_LIMIT_V4: publishing may adopt its own previously created notes, never overwrite them.
+    const okfPublication = /^okf-(?:source-navigation|nodebook-graph)-[0-9a-f]{32}$/.test(provenance)
     if (!Array.isArray(body.pages) || body.pages.length === 0) {
       return NextResponse.json({ error: 'pages must be a non-empty array' }, { status: 400 })
     }
@@ -632,6 +634,9 @@ export async function POST(request: NextRequest) {
       }
       const alias =
         sourceSummaryAlias || requestedAlias || registeredMatch?.alias || derivedAlias(pageType, title)
+      if (okfPublication && alias !== derivedAlias(pageType, title)) {
+        throw new Error(`STALE: OKF publication alias differs from planned alias for ${title}`)
+      }
       const explicitAlias = Boolean(requestedAlias)
       if (explicitAlias && pageType !== 'source-summary' && !registeredAliases.has(alias)) {
         throw new Error(
@@ -699,7 +704,7 @@ export async function POST(request: NextRequest) {
     // Validate the whole batch before writing; atomic conditional PUT closes
     // the race between this snapshot and each individual note update.
     const seenAliases = new Set<string>()
-    const planned = [] as Array<{ page: (typeof normalized)[number]; existingHash: string | null }>
+    const planned = [] as Array<{ page: (typeof normalized)[number]; existingHash: string | null; preserveExisting: boolean }>
     for (const page of normalized) {
       if (seenAliases.has(page.alias)) throw new Error(`Duplicate wiki mutation: ${page.alias}`)
       seenAliases.add(page.alias)
@@ -711,8 +716,28 @@ export async function POST(request: NextRequest) {
         (existing === null || markdownHash(existing) !== page.expectedCurrentHash)) {
         throw new Error(`Stale preview: ${page.alias} changed since preview`)
       }
-      if (existing !== null) assertDerivedWikiPage(existing, page.alias)
-      planned.push({ page, existingHash: existing === null ? null : markdownHash(existing) })
+      let preserveExisting = false
+      if (existing !== null) {
+        if (!okfPublication) assertDerivedWikiPage(existing, page.alias)
+        if (okfPublication) {
+          const frontmatter = existing.match(/^---\r?\n([\s\S]*?)\r?\n---/)?.[1] ?? ''
+          const lines = new Set(frontmatter.split(/\r?\n/))
+          if (!/^\s*-\s+memex-wiki\s*$/m.test(frontmatter) ||
+              !lines.has(`title: ${yamlQuote(page.title)}`) ||
+              !lines.has(`memex_page_type: ${yamlQuote(page.pageType)}`) ||
+              !lines.has(`memex_change_provenance: ${yamlQuote(provenance)}`) ||
+              !lines.has(`description: ${yamlQuote(page.description)}`)) {
+            // Preflight only: no note writes have occurred. Preserve the occupied note.
+            return NextResponse.json({
+              code: 'OKF_PUBLICATION_ALIAS_OCCUPIED_V5',
+              alias: page.alias,
+              error: `Occupied Wiki alias preserved: ${page.alias}; existing note is not a matching page from this publication`,
+            }, { status: 409 })
+          }
+          preserveExisting = true
+        }
+      }
+      planned.push({ page, existingHash: existing === null ? null : markdownHash(existing), preserveExisting })
     }
     if ((await fetchNote(WIKI_INDEX_ALIAS, token, true)) !== currentIndex) {
       throw new Error('Stale preview: wiki index changed before commit')
@@ -727,11 +752,11 @@ export async function POST(request: NextRequest) {
       indexExpectedHash = markdownHash(initialIndex)
     }
 
-    for (const { page, existingHash } of planned) {
+    for (const { page, existingHash, preserveExisting } of planned) {
       const alias = page.alias
       let created = false
       if (existingHash !== null) {
-        await putNote(alias, page.markdown, token, existingHash)
+        if (!preserveExisting) await putNote(alias, page.markdown, token, existingHash)
       } else {
         // Creating an alias is protected by HedgeDoc's unique-alias constraint.
         await createNamedNote(alias, page.markdown, token)

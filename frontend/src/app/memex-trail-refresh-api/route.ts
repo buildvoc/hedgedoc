@@ -9,9 +9,8 @@ const ROOT =
   process.env.MEMEX_HEDGEDOC_ROOT ?? '/data/projects/hedgedoc'
 const PYTHON =
   process.env.MEMEX_PYTHON ?? 'python3'
-const SCRIPT =
-  process.env.MEMEX_TRAIL_REFRESH_SCRIPT ??
-  `${ROOT}/memex/refresh_trails.py`
+// MEMEX_SESSION_A_UI_V1
+const SCRIPT = `${ROOT}/memex/memex-prefix-session-a.py`
 
 interface TrailRefreshRequest {
   action?: unknown
@@ -50,10 +49,12 @@ export async function POST(request: NextRequest) {
       ? 'preview'
       : body.action === 'apply'
         ? 'apply'
-        : ''
+        : body.action === 'kv-status' || body.action === 'kv-load' || body.action === 'kv-save' || body.action === 'kv-amend' || body.action === 'kv-rebuild'
+          ? body.action
+          : ''
 
   if (!action) {
-    return new Response('action must be preview or apply\n', { status: 400 })
+    return new Response('unsupported Trail or Session A action\n', { status: 400 })
   }
 
   let bundles: string[] = []
@@ -86,6 +87,7 @@ export async function POST(request: NextRequest) {
   }
 
   const args = [
+    '-u',
     SCRIPT,
     '--action',
     action
@@ -99,6 +101,7 @@ export async function POST(request: NextRequest) {
 
   const encoder = new TextEncoder()
 
+  let cancelChild: (() => void) | undefined
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
       let closed = false
@@ -140,13 +143,16 @@ export async function POST(request: NextRequest) {
       })
 
       const abort = () => {
-        if (action === 'preview' && child.exitCode === null) {
+        if (action !== 'apply' && child.exitCode === null) {
           child.kill('SIGTERM')
         }
       }
 
+      cancelChild = abort
       request.signal.addEventListener('abort', abort, { once: true })
-    }
+      if (request.signal.aborted) abort()
+    },
+    cancel() { cancelChild?.() }
   })
 
   return new Response(stream, {

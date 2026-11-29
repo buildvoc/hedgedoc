@@ -23,8 +23,14 @@ type Catalogue = {
 }
 type Group = { name: string; count: number; summaries: string[]; rawSources: string[] }
 type Pair = { topic: string; entity: string; count: number; summaries: string[] }
+// MEMEX_OKF_PREFIX_V1
+type OkfKvStats = { saved: number; restored: number; prefixTokens: number; promptTokens: number }
+type OkfKvRegistry = { prefixes: number; storedGiB: number; limitGiB: number }
 type Job = {
   available: boolean
+  kvEnabled?: boolean
+  kvStats?: OkfKvStats
+  kvRegistry?: OkfKvRegistry
   id?: string
   state?: 'running' | 'paused' | 'verifying' | 'ready' | 'applied'
   step?: number
@@ -68,6 +74,9 @@ export function MemexOkfTopicEntitySection() {
   const [job, setJob] = useState<Job | null>(null)
   const [confirmation, setConfirmation] = useState('')
   const [busy, setBusy] = useState(false)
+  const [kvEnabled, setKvEnabled] = useState(true)
+  const [kvRegistry, setKvRegistry] = useState<OkfKvRegistry | null>(null)
+  const [kvChecking, setKvChecking] = useState(false)
   const [error, setError] = useState('')
   const [message, setMessage] = useState('')
   const [filter, setFilter] = useState('')
@@ -225,7 +234,7 @@ export function MemexOkfTopicEntitySection() {
       let initial = resume && job?.id ? job : null
       while (!initial && !stopRequested.current) {
         try {
-          initial = await call('POST', { action: 'start', bundles: selectedBundles })
+          initial = await call('POST', { action: 'start', bundles: selectedBundles, kvEnabled })
         } catch (e) {
           const seconds = (e as { retrySeconds?: number }).retrySeconds
           if (!seconds) throw e
@@ -305,7 +314,19 @@ export function MemexOkfTopicEntitySection() {
       <div style={{ border: '1px solid #ddd', padding: 12, borderRadius: 6, marginTop: 12 }}>
         <h3 style={{ fontSize: 18 }}>Automated sequential source-summary review</h3>
         <p>Uses your signed-in HedgeDoc operator session and server-side Memex model settings.
-          No browser token is required. Each batch reads four summaries, then classifies them with the LLM. After classification, a checkpointed verification pass checks unchanged source content before Apply.</p>
+          No browser token is required. KV mode classifies and checkpoints one summary at a time; standard mode keeps four-summary batches. After classification, a checkpointed verification pass checks unchanged source content before Apply.</p>
+        <div style={{ border: '1px solid #ddd', padding: 10, borderRadius: 6 }}>
+          <strong>OKF persistent KV (G5)</strong><br />
+          <label><input type='checkbox' checked={kvEnabled} disabled={busy} onChange={(e) => setKvEnabled(e.target.checked)} /> Use permanent summary-prefix KV for new previews</label>{' '}
+          <button type='button' disabled={busy || kvChecking} onClick={() => {
+            setKvChecking(true); setError('')
+            void call('POST', { action: 'kv-status' }).then((result) => {
+              if (result.kvRegistry) setKvRegistry(result.kvRegistry)
+            }).catch((e: unknown) => setError(String(e))).finally(() => setKvChecking(false))
+          }}>KV status</button>
+          <p style={{ margin: '6px 0' }}>Saved prefixes load automatically. New/changed summaries save new prefixes during preview. Resuming keeps the original preview mode. No separate Trail Session A manifest or automatic Apply.</p>
+          {kvRegistry && <p>OKF prefixes: {kvRegistry.prefixes} · shared storage: {kvRegistry.storedGiB.toFixed(2)}/{kvRegistry.limitGiB.toFixed(2)} GiB</p>}
+        </div>
         <div style={{ marginTop: 12, marginBottom: 12 }}>
           <label htmlFor='okf-source-refresh-bundles'><strong>OKF bundle scope</strong></label>
           <div style={{ margin: '6px 0', opacity: 0.78 }}>
@@ -370,7 +391,10 @@ export function MemexOkfTopicEntitySection() {
           background: '#101010', color: '#f7f7f7', fontSize: 12, borderRadius: 4 }}>
           {job?.available
             ? `Source summaries reviewed: ${job.reviews ?? 0}/${job.sourceSummaries ?? 0}\n` +
-              `LLM batches: ${job.step ?? 0}/${job.totalSteps ?? 0}\n` +
+              `Checkpoint batches: ${job.step ?? 0}/${job.totalSteps ?? 0}\n` +
+              `KV mode: ${job.kvEnabled ? 'persistent OKF prefix' : 'standard'}\n` +
+              (job.kvEnabled && job.kvStats ? `KV new saves: ${job.kvStats.saved} · existing restores: ${job.kvStats.restored}\n` +
+                `Verified prefix tokens: ${job.kvStats.prefixTokens} / ${job.kvStats.promptTokens} total prompt tokens\n` : '') +
               `Source verification: ${job.verified ?? 0}/${job.sourceSummaries ?? 0}\n` +
               `Discovered Topics: ${topics.length}; Entities: ${entities.length}\n` +
               `Source-backed co-occurrence candidates: ${pairs.length}\n` +

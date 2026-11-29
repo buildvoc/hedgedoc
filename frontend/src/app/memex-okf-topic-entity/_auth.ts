@@ -1,3 +1,4 @@
+import { timingSafeEqual } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import type { NextRequest } from 'next/server'
 
@@ -28,13 +29,25 @@ const setting = async (name: string): Promise<string> => {
 export const okfRelationsWriteEnabled = async (): Promise<boolean> =>
   (await setting('MEMEX_OKF_RELATIONS_WRITE_ENABLED')) === '1'
 
-/** Allow the single named HedgeDoc account to run preview/apply.
- * A browser login session is required; the MEMEX_API_TOKEN is never exposed.
- * A missing operator username fails closed.
+/** Operator auth: existing HedgeDoc session, or explicitly enabled
+ * terminal-only bearer auth using the existing server-side MEMEX_API_TOKEN.
+ * The token is never returned to the browser or logged. Fail closed unless
+ * MEMEX_OKF_TERMINAL_TOKEN_AUTH=1 and operator username are configured.
  */
 export const authorizedOkfOperator = async (request: NextRequest): Promise<boolean> => {
   const operator = await setting('MEMEX_OKF_REFRESH_OPERATOR_USERNAME')
   if (!operator) return false
+  if ((await setting('MEMEX_OKF_TERMINAL_TOKEN_AUTH')) === '1') {
+    const auth = request.headers.get('authorization') ?? ''
+    const match = /^Bearer ([^\s]+)$/.exec(auth)
+    if (match) {
+      const expectedToken = await setting('MEMEX_API_TOKEN')
+      const expected = Buffer.from(expectedToken, 'utf8')
+      const provided = Buffer.from(match[1], 'utf8')
+      if (expected.length >= 24 && expected.length === provided.length &&
+          timingSafeEqual(expected, provided)) return true
+    }
+  }
   const cookie = request.headers.get('cookie')
   if (!cookie) return false
   try {

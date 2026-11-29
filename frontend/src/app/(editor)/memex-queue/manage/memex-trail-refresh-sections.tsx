@@ -4,6 +4,9 @@ import { useEffect, useRef, useState } from 'react'
 
 import { MemexOkfTopicEntitySection } from '../../../../components/memex/memex-okf-topic-entity-section'
 
+// MEMEX_SESSION_A_UI_V1
+type RefreshAction = 'preview' | 'apply' | 'kv-status' | 'kv-load' | 'kv-save' | 'kv-amend' | 'kv-rebuild'
+
 type BundleOption = { name: string; count: number }
 type BundleCatalogue = {
   bundles?: BundleOption[]
@@ -33,7 +36,7 @@ const dangerButtonStyle = {
 
 export const MemexTrailRefreshSections = () => {
   const [running, setRunning] = useState(false)
-  const [mode, setMode] = useState<'preview' | 'apply' | ''>('')
+  const [mode, setMode] = useState<RefreshAction | ''>('')
   const [log, setLog] = useState('')
   const [previewHash, setPreviewHash] = useState('')
   const [trailCount, setTrailCount] = useState(0)
@@ -78,7 +81,7 @@ export const MemexTrailRefreshSections = () => {
     setConfirmation('')
   }
 
-  const run = async (action: 'preview' | 'apply') => {
+  const run = async (action: RefreshAction) => {
     if (running) return
 
     if (action === 'apply') {
@@ -111,7 +114,7 @@ export const MemexTrailRefreshSections = () => {
           action,
           previewHash: action === 'apply' ? previewHash : undefined,
           confirmation: action === 'apply' ? confirmation : undefined,
-          bundles: action === 'preview' ? selectedBundles : undefined
+          bundles: action !== 'apply' ? selectedBundles : undefined
         })
       })
 
@@ -173,9 +176,9 @@ export const MemexTrailRefreshSections = () => {
         setConfirmation('')
       }
     } catch (caught) {
-      if (controller.signal.aborted && action === 'preview') {
+      if (controller.signal.aborted && action !== 'apply') {
         setLog((current) =>
-          `${current}${current.endsWith('\n') || !current ? '' : '\n'}PREVIEW STOPPED BY USER\n`
+          `${current}${current.endsWith('\n') || !current ? '' : '\n'}OPERATION STOPPED BY USER\n`
         )
       } else {
         setError(caught instanceof Error ? caught.message : String(caught))
@@ -262,6 +265,23 @@ export const MemexTrailRefreshSections = () => {
             <p role='alert' style={{ color: 'var(--bs-danger, #dc3545)' }}>{bundleError}</p>
           ) : null}
         </div>
+        <div style={{ ...panelStyle, marginTop: '12px', padding: '12px' }}>
+          <strong>Persistent KV session A (G5)</strong>
+          <p style={{ margin: '6px 0', opacity: 0.8 }}>
+            Load verifies the saved session; document prefixes restore on demand. Amend prepares only
+            missing or changed indexed document prefixes. Save records the current scope. Rebuild
+            refreshes the manifest without deleting KV files. These controls do not Apply Trails.
+          </p>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
+            <button type='button' style={buttonStyle} disabled={running} onClick={() => void run('kv-status')}>Session status</button>
+            <button type='button' style={buttonStyle} disabled={running} onClick={() => void run('kv-load')}>Load session A</button>
+            <button type='button' style={{ ...buttonStyle, fontWeight: 600 }} disabled={running || selectedBundles.length === 0} onClick={() => void run('kv-amend')}>Amend session A</button>
+            <button type='button' style={buttonStyle} disabled={running || selectedBundles.length === 0} onClick={() => void run('kv-save')}>Save session A</button>
+            <button type='button' style={buttonStyle} disabled={running || selectedBundles.length === 0} onClick={() => {
+              if (window.confirm('Rebuild the Session A manifest for the selected scope? Existing KV files will be retained.')) void run('kv-rebuild')
+            }}>Rebuild manifest</button>
+          </div>
+        </div>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px', alignItems: 'center' }}>
           <button
             type='button'
@@ -284,10 +304,10 @@ export const MemexTrailRefreshSections = () => {
           <button
             type='button'
             style={buttonStyle}
-            disabled={!running || mode !== 'preview'}
+            disabled={!running || mode === 'apply'}
             onClick={() => abortRef.current?.abort()}
           >
-            Stop preview
+            Stop operation
           </button>
         </div>
 
@@ -349,7 +369,7 @@ export const MemexTrailRefreshSections = () => {
             wordBreak: 'break-word'
           }}
         >
-          {log || 'No sequential trail preview has been generated yet.'}
+          {log || 'No Trail or Session A operation has been started.'}
         </pre>
       </section>
 

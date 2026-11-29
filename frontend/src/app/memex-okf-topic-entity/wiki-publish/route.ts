@@ -1,3 +1,4 @@
+import { conceptEvidenceProblem, conceptNameProblem } from '../_concept_validation'
 import { randomBytes } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
@@ -18,6 +19,8 @@ const MAINTAIN_URL = (process.env.MEMEX_WIKI_MAINTAIN_URL ??
 const GRAPH_ALIAS = 'memex-wiki-synthesis-okf-source-navigation-graph'
 const GRAPH_TITLE = 'OKF Source Navigation Graph'
 const MAX_STEP = 8
+// MEMEX_OKF_PUBLICATION_ALIAS_LIMIT_V4
+const MAX_HTTP_ALIAS_LENGTH = 100
 const GAP_MS = 90_000 // Paces bulk writes beneath unauthenticated API limits with headroom for other traffic.
 
 const isObject = (x: unknown): x is Record<string, unknown> =>
@@ -37,6 +40,12 @@ class RateLimited extends Error {
   }
 }
 
+class OccupiedPublicationAlias extends Error {
+  constructor(readonly alias: string) {
+    super(`Occupied Wiki alias preserved: ${alias}`)
+  }
+}
+
 type Kind = 'topic' | 'entity'
 type Item = { kind: Kind; name: string; alias: string }
 type Job = {
@@ -52,6 +61,7 @@ type Job = {
   created: number
   skippedExisting: number
   rejected: string[]
+  blockedAliases?: string[]
   lastWriteAt: number
   graphState?: 'pending' | 'created' | 'preserved'
 }
@@ -80,6 +90,8 @@ const readJob = async (): Promise<Job | null> => {
       !job.items.every((item: unknown) => isObject(item) &&
         (item.kind === 'topic' || item.kind === 'entity') &&
         typeof item.name === 'string' && validAlias(item.alias)) ||
+      (job.blockedAliases !== undefined && (!Array.isArray(job.blockedAliases) ||
+        !job.blockedAliases.every(validAlias))) ||
       typeof job.id !== 'string' || typeof job.indexRevision !== 'string' ||
       typeof job.cursor !== 'number' || typeof job.created !== 'number') {
     throw new Error('Invalid OKF Wiki publication checkpoint; refusing to overwrite')
@@ -110,6 +122,13 @@ const requestJson = async (url: string, init: RequestInit = {}): Promise<Record<
     const seconds = raw && /^\d+$/.test(raw) ? Number(raw) : 300
     throw new RateLimited(Math.max(10, Math.min(600, seconds)))
   }
+  if (response.status === 409) {
+    const conflict: unknown = (() => { try { return JSON.parse(text) } catch { return null } })()
+    if (isObject(conflict) && conflict.code === 'OKF_PUBLICATION_ALIAS_OCCUPIED_V5' &&
+        validAlias(conflict.alias)) {
+      throw new OccupiedPublicationAlias(conflict.alias)
+    }
+  }
   if (!response.ok) throw new Error(`Wiki maintenance HTTP ${response.status}: ${text.slice(0, 350)}`)
   const value: unknown = JSON.parse(text)
   if (!isObject(value)) throw new Error('Wiki maintenance returned invalid JSON')
@@ -134,6 +153,20 @@ function plan(index: SourceIndex, catalogue: CataloguePage[]): {
   const items: Item[] = []
   const rejected: string[] = []
   let skippedExisting = 0
+  // Report excluded legacy classifications; never create a page from them.
+  const rejectedNames = new Set<string>()
+  for (const summary of index.summaries) {
+    for (const [kind, items] of ([['topic', summary.topics], ['entity', summary.entities]] as const)) {
+      for (const item of items) {
+        const reason = conceptEvidenceProblem(item)
+        const label = typeof item?.name === 'string' ? item.name : '(invalid name)'
+        const valid = (kind === 'topic' ? grouped.topics : grouped.entities)
+          .some((group) => key(group.name) === key(label))
+        if (reason && !valid) rejectedNames.add(`${kind}: ${label.slice(0, 70)} (${reason})`)
+      }
+    }
+  }
+  rejected.push(...rejectedNames)
   for (const [kind, groups] of ([['topic', grouped.topics], ['entity', grouped.entities]] as
     Array<[Kind, ConceptGroup[]]>)) {
     for (const group of groups) {
@@ -144,6 +177,10 @@ function plan(index: SourceIndex, catalogue: CataloguePage[]): {
         continue
       }
       const alias = aliasFor(kind, name)
+      if (alias.length > MAX_HTTP_ALIAS_LENGTH) {
+        rejected.push(`${kind}: ${name.slice(0, 70)} (alias exceeds HTTP router limit of ${MAX_HTTP_ALIAS_LENGTH})`)
+        continue
+      }
       const titleKey = `${kind}:${key(name)}`
       const collision = taken.get(alias)
       if (collision && collision !== titleKey) {
@@ -190,7 +227,7 @@ const generateMutation = (
   for (const summary of index.summaries) {
     if (!group.summaries.includes(summary.alias)) continue
     const matches = item.kind === 'topic' ? summary.topics : summary.entities
-    const evidence = matches.find((e) => key(e.name) === key(item.name))
+    const evidence = matches.find((e) => !conceptEvidenceProblem(e) && key(e.name) === key(item.name))
     if (!evidence) continue
     const quote = safeMarkdown(evidence.quote).slice(0, 180)
     excerpts.push(`- [${safeMarkdown(summary.alias)}](/n/${summary.alias}) — evidence excerpt: “${quote}”`)
@@ -409,7 +446,9 @@ export async function POST(request: NextRequest) {
           })
           if (result.committed !== true || result.count !== 1 ||
               !Array.isArray(result.pages) || !result.pages.some((page: unknown) =>
-                isObject(page) && page.alias === GRAPH_ALIAS && page.created === true)) {
+                isObject(page) && page.alias === GRAPH_ALIAS &&
+                page.pageType === 'synthesis' && typeof page.title === 'string' &&
+                key(page.title) === key(GRAPH_TITLE) && typeof page.created === 'boolean')) {
             throw new Error('Graph publication confirmation failed; inspect Wiki catalogue before retrying')
           }
           job.graphState = 'created'
@@ -425,37 +464,78 @@ export async function POST(request: NextRequest) {
       const planned = job.items.slice(job.cursor, job.cursor + MAX_STEP)
       const toCreate: Item[] = []
       let skipped = 0
+      const blocked = new Set(job.blockedAliases ?? [])
       for (const item of planned) {
+        if (blocked.has(item.alias)) continue
+        // MEMEX_OKF_CONCEPT_VALIDATION_V6: old jobs retain cursor and revision.
+        const eligible = (item.kind === 'topic' ? groups.topics : groups.entities)
+          .some((group) => key(group.name) === key(item.name))
+        const invalid = conceptNameProblem(item.name) || (!eligible ? 'no valid supporting classification' : null)
+        if (invalid) {
+          const reason = `${item.kind}: ${item.name.slice(0, 70)} (${invalid})`
+          if (!job.rejected.includes(reason)) job.rejected.push(reason)
+          continue
+        }
+        if (item.alias.length > MAX_HTTP_ALIAS_LENGTH) {
+          const reason = `${item.kind}: ${item.name.slice(0, 70)} (alias exceeds HTTP router limit of ${MAX_HTTP_ALIAS_LENGTH})`
+          if (!job.rejected.includes(reason)) job.rejected.push(reason)
+          continue
+        }
         const registered = catalogByAlias.get(item.alias)
         if (registered) {
           if (registered.pageType !== item.kind || key(registered.title) !== key(item.name)) {
-            throw new Error(`STALE: Wiki alias collision, refusing overwrite ${item.alias}`)
+            const reason = `${item.kind}: ${item.name.slice(0, 70)} (occupied registered alias preserved: ${item.alias})`
+            if (!job.rejected.includes(reason)) job.rejected.push(reason)
+            blocked.add(item.alias)
+            job.blockedAliases = [...blocked]
+            continue
           }
           skipped++
         } else { toCreate.push(item) }
       }
-      const publishableAliases = new Set([...catalogByAlias.keys(), ...job.items.map((p) => p.alias)])
+      const publishableAliases = new Set([...catalogByAlias.keys(), ...job.items.map((p) => p.alias)]
+        .filter((alias) => alias.length <= MAX_HTTP_ALIAS_LENGTH && !blocked.has(alias)))
       if (toCreate.length) {
         const pages = toCreate.map((item) => generateMutation(item, index,
           groups.topics, groups.entities, groups.cooccurrences, publishableAliases))
         // The standard Wiki maintenance route owns generated-page mutations and
         // its catalogue update. It validates canonical sourceAliases and refuses
         // to overwrite aliases which are not registered derived Wiki pages.
-        const result = await requestJson(MAINTAIN_URL, {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            dryRun: false,
-            provenance: `okf-source-navigation-${job.id}`,
-            pages,
-          }),
-        })
+        let result: Record<string, unknown>
+        try {
+          result = await requestJson(MAINTAIN_URL, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              dryRun: false,
+              provenance: `okf-source-navigation-${job.id}`,
+              pages,
+            }),
+          })
+        } catch (error) {
+          if (!(error instanceof OccupiedPublicationAlias)) throw error
+          const item = toCreate.find((candidate) => candidate.alias === error.alias)
+          if (!item || blocked.has(item.alias)) throw error
+          const reason = `${item.kind}: ${item.name.slice(0, 70)} (occupied note preserved: ${item.alias})`
+          if (!job.rejected.includes(reason)) job.rejected.push(reason)
+          blocked.add(item.alias)
+          job.blockedAliases = [...blocked]
+          // Maintenance rejected before writing. Keep cursor and counters unchanged;
+          // persist the exclusion, pace the retry, then process the rest of the batch.
+          job.lastWriteAt = Date.now()
+          job.updatedAt = new Date().toISOString()
+          job.state = 'running'
+          await writeJob(job)
+          return publicJob(job)
+        }
         if (result.committed !== true || result.count !== pages.length) {
           throw new Error('Wiki maintenance did not confirm all generated pages; checkpoint unchanged')
         }
         const confirmedPages = Array.isArray(result.pages) ? result.pages : []
         if (confirmedPages.length !== pages.length ||
             toCreate.some((item) => !confirmedPages.some((p: unknown) =>
-              isObject(p) && p.alias === item.alias && p.created === true))) {
+              isObject(p) && p.alias === item.alias &&
+              p.pageType === item.kind && typeof p.title === 'string' &&
+              key(p.title) === key(item.name) && typeof p.created === 'boolean'))) {
           throw new Error('Wiki maintenance returned unexpected aliases; inspect Wiki catalogue before resuming')
         }
       }
