@@ -1,4 +1,5 @@
 import { readOkfRelations } from '../memex-okf-topic-entity/_store'
+import { readSourceIndex } from '../memex-okf-topic-entity/_source_index'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { NextRequest, NextResponse } from 'next/server'
@@ -263,6 +264,50 @@ const resolveFocus = async (pages: WikiPageRef[]): Promise<ResolvedFocus> => {
   }
 }
 
+// MEMEX_WIKI_CHAT_CITED_GRAPH_V1: preserve the v1 wire contract. For cited
+// source summaries, sourceAliases is authoritative; concepts are context only.
+const resolveCitedFocus = async (pages: WikiPageRef[]): Promise<ResolvedFocus> => {
+  const empty: ResolvedFocus = { version: 1, updatedAt: new Date().toISOString(),
+    mode: 'none', topicAliases: [], entityAliases: [], sourceAliases: [] }
+  if (!pages.length) return empty
+  if (pages.length > 128) throw new Error('Too many graph reference pages')
+  const requested = new Set(pages.flatMap((page) =>
+    page && typeof page.alias === 'string' && /^memex-wiki-[A-Za-z0-9_-]{1,150}$/.test(page.alias) ? [page.alias] : []))
+  const url = process.env.MEMEX_WIKI_MAINTAIN_URL ?? 'http://127.0.0.1:3101/memex-wiki-maintain'
+  const response = await fetch(url, { cache: 'no-store' })
+  if (!response.ok) throw new Error(`Wiki catalogue HTTP ${response.status}`)
+  const body = await response.json() as { pages?: WikiPageRef[] }
+  if (!Array.isArray(body.pages)) throw new Error('Missing wiki catalogue')
+  const catalogue = body.pages.filter((p) => p && typeof p.alias === 'string' && typeof p.title === 'string')
+  const cited = catalogue.filter((p) => requested.has(p.alias!))
+  const direct = cited.filter((p) => p.pageType === 'source-summary')
+  const { index } = await readSourceIndex()
+  const indexed = index?.summaries ?? []
+  const byAlias = new Map(indexed.map((entry) => [entry.alias, entry]))
+  const validRaw = (alias: unknown): alias is string => typeof alias === 'string' && /^[A-Za-z0-9_-]{1,150}$/.test(alias) && !alias.startsWith('memex-wiki-')
+  const raw = new Set<string>()
+  // If source summaries are cited, only their raw evidence controls the filter.
+  // Concept/comparison provenance cannot silently widen that explicit set.
+  for (const page of direct.length ? direct : cited) {
+    const known = byAlias.get(page.alias!)?.rawAliases.filter(validRaw) ?? []
+    const aliases = known.length ? known : (await readWikiPage(page.alias!)).sources.filter(validRaw)
+    if (page.pageType === 'source-summary' && !aliases.length) throw new Error(`Missing canonical source for ${page.alias}`)
+    aliases.forEach((alias) => raw.add(alias))
+  }
+  const normalize = (name: string) => name.normalize('NFKC').trim().replace(/\s+/g, ' ').toLocaleLowerCase()
+  const related = indexed.filter((entry) => entry.rawAliases.some((alias) => raw.has(alias)))
+  const topicNames = new Set(related.flatMap((entry) => entry.topics.map((item) => normalize(item.name))))
+  const entityNames = new Set(related.flatMap((entry) => entry.entities.map((item) => normalize(item.name))))
+  const topicAliases = unique(catalogue.filter((p) => p.pageType === 'topic' &&
+    (requested.has(p.alias!) || topicNames.has(normalize(p.title!)))).map((p) => p.alias!))
+  const entityAliases = unique(catalogue.filter((p) => p.pageType === 'entity' &&
+    (requested.has(p.alias!) || entityNames.has(normalize(p.title!)))).map((p) => p.alias!))
+  // "topic" is the existing non-empty focus mode, even for a direct-only
+  // source filter with no published topic. Do not introduce an unknown mode.
+  return { ...empty, mode: raw.size ? 'topic' : 'none', topicAliases, entityAliases,
+    sourceAliases: [...raw] }
+}
+
 const writeFocus = async (focus: ResolvedFocus): Promise<void> => {
   await mkdir(dirname(FOCUS_PATH), { recursive: true })
   const temporary = `${FOCUS_PATH}.${process.pid}.tmp`
@@ -272,8 +317,12 @@ const writeFocus = async (focus: ResolvedFocus): Promise<void> => {
 
 export const POST = async (request: NextRequest) => {
   try {
-    const body = (await request.json()) as { pages?: WikiPageRef[] }
-    const focus = await resolveFocus(Array.isArray(body.pages) ? body.pages : [])
+    const body = (await request.json()) as { pages?: WikiPageRef[]; referenceMode?: string; graphVersion?: string }
+    if (body.graphVersion === 'MEMEX_WIKI_CHAT_CITED_GRAPH_V1') {
+      return NextResponse.json({ error: 'Reload Wiki Chat: MEMEX_WIKI_CHAT_CITED_GRAPH_V2 is active' }, { status: 409 })
+    }
+    const pages = Array.isArray(body.pages) ? body.pages : []
+    const focus = body.referenceMode === 'cited' ? await resolveCitedFocus(pages) : await resolveFocus(pages)
     await writeFocus(focus)
     return NextResponse.json(focus)
   } catch (error) {

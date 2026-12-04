@@ -69,7 +69,7 @@ type WikiPublish = {
   graphAlias?: string | null
 }
 
-export function MemexOkfTopicEntitySection() {
+export function MemexOkfTopicEntitySection({ onBusyChange }: { onBusyChange?: (busy: boolean) => void } = {}) {
   const [catalogue, setCatalogue] = useState<Catalogue | null>(null)
   const [job, setJob] = useState<Job | null>(null)
   const [confirmation, setConfirmation] = useState('')
@@ -77,6 +77,7 @@ export function MemexOkfTopicEntitySection() {
   const [kvEnabled, setKvEnabled] = useState(true)
   const [kvRegistry, setKvRegistry] = useState<OkfKvRegistry | null>(null)
   const [kvChecking, setKvChecking] = useState(false)
+  useEffect(() => { onBusyChange?.(busy || kvChecking) }, [busy, kvChecking, onBusyChange])
   const [error, setError] = useState('')
   const [message, setMessage] = useState('')
   const [filter, setFilter] = useState('')
@@ -102,6 +103,34 @@ export function MemexOkfTopicEntitySection() {
       setSelectedBundles((current) => current.filter((name) => known.has(name)))
     }
   }, [])
+
+  const [mergeFrom, setMergeFrom] = useState('')
+  const [mergeTo, setMergeTo] = useState('')
+  const mergeBundle = async () => {
+    if (busy) return
+    setBusy(true); setError(''); setMessage('')
+    const from = mergeFrom, to = mergeTo.trim()
+    const request = async (payload: Record<string, unknown>) => {
+      const response = await fetch('/memex-wiki-maintain', {
+        method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      })
+      const data = await response.json() as { error?: string; previewHash?: string; total?: number; batch?: string[]; merged?: number; remaining?: number; backup?: string }
+      if (!response.ok) throw new Error(data.error ?? `Bundle operation HTTP ${response.status}`)
+      return data
+    }
+    try {
+      const preview = await request({ action: 'bundle-preview', from, to })
+      if (!preview.previewHash || !preview.batch?.length) throw new Error('Invalid merge preview')
+      const confirmation = window.prompt(`Merge ${from} into ${to}?\n${preview.total} remaining; this batch: ${preview.batch.length}\n${preview.batch.join('\n')}\nType MERGE to confirm.`)
+      if (confirmation !== 'MERGE') { setMessage('Bundle merge cancelled.'); return }
+      const result = await request({ action: 'bundle-merge', from, to, previewHash: preview.previewHash, confirmation })
+      await refreshCatalogue()
+      setMessage(`Bundle metadata updated: ${result.merged}; remaining: ${result.remaining}. Backup: ${result.backup}. ${result.remaining ? 'Repeat the merge.' : 'Merge complete. Reload /manage before further processing.'}`)
+      if (result.remaining === 0) { setMergeFrom(''); setMergeTo('') }
+    } catch (e) { setError(e instanceof Error ? e.message : String(e)) }
+    finally { setBusy(false) }
+  }
 
   useEffect(() => { void refreshCatalogue().catch((e: unknown) => setError(String(e))) }, [refreshCatalogue])
 
@@ -310,6 +339,26 @@ export function MemexOkfTopicEntitySection() {
       </div>
       {error && <p role='alert' style={{ color: '#b32d2e' }}>{error}</p>}
       {message && <p role='status'>{message}</p>}
+
+      <div style={{ border: '1px solid #ddd', padding: 12, borderRadius: 6, marginTop: 12 }}>
+        <h3 style={{ fontSize: 18 }}>Manage OKF bundles</h3>
+        <p>Merge an existing bundle into another bundle, or rename it to a new canonical name. Only source-summary bundle metadata and Wiki catalogue assignments change. The old name is retained as a canonical alias for future ingestion. Stop all processing before merging.</p>
+        <label>Source bundle{' '}
+          <select value={mergeFrom} disabled={busy || !catalogue?.writeEnabled} onChange={(e) => setMergeFrom(e.target.value)}>
+            <option value=''>Select bundle</option>
+            {(catalogue?.bundles ?? []).map((b) => <option key={b.name} value={b.name}>{b.name} ({b.count})</option>)}
+          </select>
+        </label>{' '}
+        <label>Canonical target{' '}
+          <input value={mergeTo} list='memex-bundle-targets' disabled={busy || !catalogue?.writeEnabled} onChange={(e) => setMergeTo(e.target.value)} placeholder='Existing or new bundle name' />
+        </label>
+        <datalist id='memex-bundle-targets'>
+          {(catalogue?.bundles ?? []).filter((b) => b.name !== mergeFrom).map((b) => <option key={b.name} value={b.name} />)}
+        </datalist>{' '}
+        <button type='button' disabled={busy || !catalogue?.writeEnabled || !mergeFrom || !mergeTo.trim() || mergeFrom === mergeTo.trim()}
+          onClick={() => void mergeBundle()}>Preview and merge bundle</button>
+        <p style={{ margin: '6px 0' }}>Up to four source summaries per confirmed batch. For larger bundles, repeat until remaining is zero. Afterwards reload /manage and rebuild the Trail Session A manifest for the new scope. Review changed summaries with OKF before applying a new index. No KV files are deleted.</p>
+      </div>
 
       <div style={{ border: '1px solid #ddd', padding: 12, borderRadius: 6, marginTop: 12 }}>
         <h3 style={{ fontSize: 18 }}>Automated sequential source-summary review</h3>

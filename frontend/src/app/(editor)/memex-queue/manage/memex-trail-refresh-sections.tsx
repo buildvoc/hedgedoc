@@ -1,6 +1,7 @@
 'use client'
 
 import { useEffect, useRef, useState } from 'react'
+import { MemexGuidedRefresh } from './memex-guided-refresh'
 
 import { MemexOkfTopicEntitySection } from '../../../../components/memex/memex-okf-topic-entity-section'
 
@@ -34,7 +35,10 @@ const dangerButtonStyle = {
   borderColor: 'var(--bs-danger, #dc3545)'
 } as const
 
-export const MemexTrailRefreshSections = () => {
+type GuidedProps = { step4Running: boolean; pendingCount: number; step4Completed: number; parentBusy: boolean }
+
+export const MemexTrailRefreshSections = ({ step4Running, pendingCount, step4Completed, parentBusy }: GuidedProps) => {
+  const [manualOkfRunning, setManualOkfRunning] = useState(false)
   const [running, setRunning] = useState(false)
   const [mode, setMode] = useState<RefreshAction | ''>('')
   const [log, setLog] = useState('')
@@ -202,6 +206,10 @@ export const MemexTrailRefreshSections = () => {
         </p>
       </header>
 
+      <MemexGuidedRefresh step4Running={step4Running} pendingCount={pendingCount}
+        step4Completed={step4Completed} manualRunning={running || manualOkfRunning || parentBusy} />
+      <details style={{ marginBottom: 16 }}>
+        <summary style={{ cursor: 'pointer', fontWeight: 600, marginBottom: 12 }}>Advanced controls — manual Trail, Session A, OKF and bundle management</summary>
       <section style={panelStyle}>
         <h2 style={{ marginTop: 0 }}>Objective</h2>
         <p style={{ marginBottom: 0 }}>
@@ -373,7 +381,8 @@ export const MemexTrailRefreshSections = () => {
         </pre>
       </section>
 
-      <MemexOkfTopicEntitySection />
+      <MemexOkfTopicEntitySection onBusyChange={setManualOkfRunning} />
+      </details>
     </>
   )
 }

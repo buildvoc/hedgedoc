@@ -1,4 +1,7 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
+import { readFile, writeFile, rename, unlink } from 'node:fs/promises'
+import { spawnSync } from 'node:child_process'
+import { authorizedOkfOperator, okfRelationsWriteEnabled } from '../memex-okf-topic-entity/_auth'
 import { NextRequest, NextResponse } from 'next/server'
 
 import { readMemexApiToken } from '../memex-revisions/_proxy'
@@ -78,6 +81,11 @@ interface WikiPageMutation {
 }
 
 interface WikiMutationRequest {
+  action?: unknown
+  from?: unknown
+  to?: unknown
+  confirmation?: unknown
+  previewHash?: unknown
   dryRun?: unknown
   provenance?: unknown
   pages?: unknown
@@ -582,9 +590,157 @@ export async function GET(request: NextRequest) {
   }
 }
 
+// MEMEX_OKF_BUNDLE_MANAGEMENT_V1: metadata-only, operator-confirmed batch merge.
+const BUNDLE_ALIASES_PATH = '/data/projects/hedgedoc/memex/okf-bundle-aliases.json'
+const bundleSlug = (value: unknown): string => {
+  if (typeof value !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(value) || value.length > 120) {
+    throw new Error('Use a lowercase hyphen-separated bundle name (maximum 120 characters)')
+  }
+  normalizeOkfBundle(value, 'source-summary')
+  return value
+}
+const readBundleAliases = async (): Promise<Map<string, string>> => {
+  let raw: string
+  try { raw = await readFile(BUNDLE_ALIASES_PATH, 'utf8') }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return new Map()
+    throw error
+  }
+  const data = JSON.parse(raw) as { version?: unknown; aliases?: unknown }
+  if (data.version !== 1 || !data.aliases || typeof data.aliases !== 'object' || Array.isArray(data.aliases)) {
+    throw new Error('Invalid canonical OKF bundle alias file')
+  }
+  const aliases = new Map(Object.entries(data.aliases).map(([from, to]) => [bundleSlug(from), bundleSlug(to)] as const))
+  for (const name of aliases.keys()) resolveBundleAlias(name, aliases)
+  return aliases
+}
+const resolveBundleAlias = (name: string, aliases: Map<string, string>): string => {
+  const seen = new Set<string>()
+  while (aliases.has(name.toLowerCase())) {
+    if (seen.has(name.toLowerCase())) throw new Error('Cycle in canonical OKF bundle aliases')
+    seen.add(name.toLowerCase())
+    name = aliases.get(name.toLowerCase())!
+  }
+  return name
+}
+const writeBundleAliases = async (aliases: Map<string, string>): Promise<void> => {
+  const temporary = `${BUNDLE_ALIASES_PATH}.${randomBytes(8).toString('hex')}.tmp`
+  try {
+    await writeFile(temporary, JSON.stringify({ version: 1, aliases: Object.fromEntries(aliases) }, null, 2) + '\n', { mode: 0o600, flag: 'wx' })
+    await rename(temporary, BUNDLE_ALIASES_PATH)
+  } finally { await unlink(temporary).catch(() => undefined) }
+}
+let bundleMergeActive = false
+let ordinaryWikiWrites = 0
+const bundleOperationIdle = async (): Promise<void> => {
+  const proc = spawnSync('pgrep', ['-f', '(^|/)(process_queue_batch|process_queue_once|refresh_trails|memex-prefix-session-a)\\.py([[:space:]]|$)'], { encoding: 'utf8' })
+  if (proc.status !== 1) throw new Error('Stop queue/Trail/Session A processing before changing bundles (or process check failed)')
+  for (const [path, allowed] of [
+    [process.env.MEMEX_OKF_SOURCE_PREVIEW_PATH ?? '/data/projects/hedgedoc/memex/okf-source-refresh-preview.json', 'applied'],
+    [process.env.MEMEX_OKF_WIKI_PUBLISH_PATH ?? '/data/projects/hedgedoc/memex/okf-wiki-publish.json', 'completed'],
+  ] as const) {
+    try {
+      const data = JSON.parse(await readFile(path, 'utf8')) as { state?: string }
+      if (data.state !== allowed) throw new Error(`Finish or discard the outstanding OKF operation before merging: ${path} (${data.state ?? 'unknown'})`)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    }
+  }
+}
+const bundleMetadataChange = (markdown: string, alias: string, from: string, to: string): string => {
+  assertDerivedWikiPage(markdown, alias)
+  const header = markdown.match(/^---\r?\n([\s\S]*?)\r?\n---(?=\r?\n|$)/)
+  if (!header || !/^memex_page_type:\s*"source-summary"\s*$/m.test(header[1])) {
+    throw new Error(`Not a source-summary: ${alias}`)
+  }
+  const fields = [...header[1].matchAll(/^memex_okf_bundle:[ \t]*([^\r\n]+)\r?$/gm)]
+  if (fields.length !== 1) throw new Error(`Missing or duplicate bundle metadata: ${alias}`)
+  const value = fields[0][1].trim()
+  // The existing Wiki writer uses JSON-quoted YAML values. Accept plain slug values too.
+  const current = value.startsWith('"') ? JSON.parse(value) : value
+  if (current === to) return markdown // Resume after note write but before catalogue checkpoint.
+  if (current !== from) throw new Error(`Bundle metadata differs from catalogue: ${alias}`)
+  const revised = header[0].replace(/^memex_okf_bundle:[^\r\n]+/m, `memex_okf_bundle: ${yamlQuote(to)}`)
+  return revised + markdown.slice(header[0].length)
+}
+const bundleMerge = async (request: NextRequest, body: WikiMutationRequest) => {
+  const origin = request.headers.get('origin')
+  const host = request.headers.get('x-forwarded-host') ?? request.headers.get('host')
+  if (!origin || !host || new URL(origin).host !== host || !(await authorizedOkfOperator(request)) || !(await okfRelationsWriteEnabled())) {
+    return NextResponse.json({ error: 'Signed-in OKF operator and enabled writes required' }, { status: 403 })
+  }
+  if (bundleMergeActive || ordinaryWikiWrites) throw new Error('Wiki mutation is active; retry when idle')
+  bundleMergeActive = true
+  try {
+    await bundleOperationIdle()
+    const from = bundleSlug(body.from)
+    const to = bundleSlug(body.to)
+    if (from === to) throw new Error('Choose a different target bundle')
+    const token = await readMemexApiToken()
+    const index = await fetchNote(WIKI_INDEX_ALIAS, token)
+    if (index === null) throw new Error('Missing Wiki catalogue')
+    const aliases = await readBundleAliases()
+    if (resolveBundleAlias(to, aliases) !== to) throw new Error('Target is a retired bundle alias; choose its canonical name')
+    if (aliases.has(from) && resolveBundleAlias(from, aliases) !== to) throw new Error('Source is already mapped to a different canonical bundle')
+    const registry = parseWikiIndex(index)
+    const affected = registry.filter((p) => p.pageType === 'source-summary' && p.okfBundle === from)
+    if (!affected.length) throw new Error('No source summaries remain in the selected bundle')
+    const batch = affected.slice(0, 4)
+    const previewHash = markdownHash(JSON.stringify([index, [...aliases], from, to]))
+    if (body.action === 'bundle-preview') return NextResponse.json({
+      previewHash, from, to, total: affected.length, batch: batch.map((p) => p.alias),
+    })
+    if (body.confirmation !== 'MERGE' || body.previewHash !== previewHash) throw new Error('Stale preview or missing MERGE confirmation')
+    const edits: Array<{ alias: string; before: string; after: string }> = []
+    for (const p of batch) {
+      const before = await fetchNote(p.alias, token)
+      if (before === null) throw new Error(`Missing source-summary: ${p.alias}`)
+      edits.push({ alias: p.alias, before, after: bundleMetadataChange(before, p.alias, from, to) })
+    }
+    // Change only the matching catalogue rows, preserving unrelated content, order and graph links.
+    const selected = new Set(batch.map((p) => p.alias))
+    const changed = new Set<string>()
+    const revisedIndex = index.split('\n').map((line) => {
+      const p = parseWikiIndex(line)[0]
+      if (!p || !selected.has(p.alias)) return line
+      const suffix = ` — okf-bundle=\`${from}\``
+      const trimmed = line.endsWith('\r') ? line.slice(0, -1) : line
+      if (!trimmed.endsWith(suffix) || changed.has(p.alias)) throw new Error(`Unexpected catalogue row: ${p.alias}`)
+      changed.add(p.alias)
+      return trimmed.slice(0, -suffix.length) + ` — okf-bundle=\`${to}\`` + (line.endsWith('\r') ? '\r' : '')
+    }).join('\n')
+    if (changed.size !== batch.length) throw new Error('Not all previewed catalogue rows could be located')
+    if ((await fetchNote(WIKI_INDEX_ALIAS, token)) !== index) throw new Error('Stale preview: Wiki catalogue changed before merge')
+    // Before any persistent write, retain exact originals and the previous mapping.
+    const backup = `/backups/builds/memex-bundle-merge-${Date.now()}-${randomBytes(6).toString('hex')}.json`
+    await writeFile(backup, JSON.stringify({ version: 1, from, to, index, aliases: Object.fromEntries(aliases), notes: edits.map(({ alias, before }) => ({ alias, markdown: before })) }, null, 2), { flag: 'wx', mode: 0o600 })
+    invalidateWikiReadCache()
+    try {
+      // Retire the old spelling before updating the notes. A partial batch can be resumed with the same source/target.
+      aliases.set(from, to)
+      await writeBundleAliases(aliases)
+      for (const edit of edits) {
+        if (edit.before !== edit.after) await putNote(edit.alias, edit.after, token, markdownHash(edit.before))
+      }
+      await putNote(WIKI_INDEX_ALIAS, revisedIndex, token, markdownHash(index))
+    } catch (error) {
+      throw new Error(`Bundle merge interrupted; retry the same source and target after checking the error. Backup: ${backup}. ${error instanceof Error ? error.message : String(error)}`)
+    }
+    return NextResponse.json({ merged: batch.length, remaining: affected.length - batch.length, backup, marker: 'MEMEX_OKF_BUNDLE_MANAGEMENT_V1' })
+  } finally {
+    invalidateWikiReadCache()
+    bundleMergeActive = false
+  }
+}
+
 export async function POST(request: NextRequest) {
+  let counted = false
   try {
     const body = (await request.json()) as WikiMutationRequest
+    if (body.action === 'bundle-preview' || body.action === 'bundle-merge') return await bundleMerge(request, body)
+    if (bundleMergeActive) throw new Error('Bundle merge active; retry Wiki mutation when idle')
+    ordinaryWikiWrites += 1
+    counted = true
     const dryRun = body.dryRun === true
     const provenance = cleanText(
       body.provenance ?? 'conversation',
@@ -608,6 +764,7 @@ export async function POST(request: NextRequest) {
     const registeredAliases = new Set(registry.map((entry) => entry.alias))
     const requestTimestamp = new Date().toISOString()
 
+    const bundleAliases = await readBundleAliases()
     const normalized = (body.pages as WikiPageMutation[]).map((page) => {
       const requestedAlias = normalizeAlias(page.alias)
       if (page.alias !== undefined && !requestedAlias) {
@@ -646,7 +803,7 @@ export async function POST(request: NextRequest) {
 
       const description = cleanText(page.description, 'description', 500)
       const tags = normalizeTags(page.tags, pageType)
-      const okfBundle = normalizeOkfBundle(page.okfBundle, pageType)
+      const okfBundle = resolveBundleAlias(normalizeOkfBundle(page.okfBundle, pageType), bundleAliases)
       const sourcePages = normalizeSourcePages(page.sourcePages, pageType)
       const sourceAnchor = normalizeSourceAnchor(page.sourceAnchor, pageType)
       const benchmarkGoldGeneratorModel = normalizeBenchmarkGoldGeneratorModel(
@@ -805,5 +962,7 @@ export async function POST(request: NextRequest) {
     const message = error instanceof Error ? error.message : 'Memex wiki mutation failed'
     const status = message.startsWith('Stale preview:') ? 409 : 500
     return NextResponse.json({ error: message }, { status })
+  } finally {
+    if (counted) ordinaryWikiWrites -= 1
   }
 }

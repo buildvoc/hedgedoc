@@ -1193,7 +1193,7 @@ def load_wiki_context(queued_title, queued_alias):
             "description": description,
             "sourceAliases": [],
             "sourceAnchor": "",
-            "okfBundle": "",
+            "okfBundle": str(page.get("okfBundle") or "").strip() if page_type == "source-summary" else "",
             "fullContext": False,
         }
         catalogue_lines.append(
@@ -1267,7 +1267,7 @@ def load_wiki_context(queued_title, queued_alias):
         {
             str(page.get("okfBundle") or "").strip()
             for page in registry.values()
-            if page.get("fullContext") and page.get("okfBundle")
+            if page.get("pageType") == "source-summary" and page.get("okfBundle")
         },
         key=str.casefold,
     )
@@ -1275,7 +1275,7 @@ def load_wiki_context(queued_title, queued_alias):
         context_parts.extend(
             [
                 "",
-                "EXISTING OKF BUNDLES OBSERVED IN FULL CONTEXT:",
+                "EXISTING OKF BUNDLES FROM THE COMPLETE WIKI CATALOGUE (reuse these exact names when suitable):",
                 *[f"- {name}" for name in observed_bundles],
             ]
         )
@@ -1503,9 +1503,35 @@ def normalize_okf_bundle_name(value):
     return name
 
 
+# MEMEX_OKF_BUNDLE_MANAGEMENT_V1: explicit operator aliases, not guessed synonyms.
+def resolve_operator_bundle_alias(name):
+    path = Path("/data/projects/hedgedoc/memex/okf-bundle-aliases.json")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return name
+    if not isinstance(data, dict) or data.get("version") != 1 or not isinstance(data.get("aliases"), dict):
+        raise ValueError("Invalid canonical OKF bundle alias file")
+    aliases = data["aliases"]
+    for source, target in aliases.items():
+        if not isinstance(source, str) or not isinstance(target, str) or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", source) or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", target):
+            raise ValueError("Invalid canonical OKF bundle alias entry")
+    seen = set()
+    while name.casefold() in aliases:
+        key = name.casefold()
+        if key in seen:
+            raise ValueError("Cycle in canonical OKF bundle aliases")
+        seen.add(key)
+        name = normalize_okf_bundle_name(aliases[key])
+    return name
+
+
 def canonicalize_okf_bundle_name(bundle_name, observed_bundles):
     """Collapse obvious legacy bundle variants onto an observed canonical bundle."""
     chosen = normalize_okf_bundle_name(bundle_name)
+    canonical = resolve_operator_bundle_alias(chosen)
+    if canonical != chosen:
+        return canonical
     if not chosen:
         return chosen
 
@@ -1514,7 +1540,7 @@ def canonicalize_okf_bundle_name(bundle_name, observed_bundles):
     seen = set()
     for raw in observed_bundles or []:
         try:
-            name = normalize_okf_bundle_name(raw)
+            name = resolve_operator_bundle_alias(normalize_okf_bundle_name(raw))
         except ValueError:
             continue
         key = name.casefold()
@@ -1837,7 +1863,6 @@ def normalize_wiki_mutations(
                 for candidate in registry.values()
                 if candidate is not existing
                 and candidate.get("pageType") == "source-summary"
-                and candidate.get("fullContext")
                 and candidate.get("okfBundle")
             ]
             canonical_okf_bundle = canonicalize_okf_bundle_name(

@@ -1300,9 +1300,14 @@ export const MemexQueueManager = ({
         </div>
 
         <p>
-          Creates or updates the derived <code>source-summary</code> for each pending
-          HedgeDoc source. Trail review, Topic/Entity discovery and other
-          corpus-global Wiki work run separately in Step 5.
+          Creates or updates one derived <code>source-summary</code> for each pending
+          HedgeDoc source and assigns one primary OKF bundle. Bundle selection is
+          based on the source&apos;s dominant knowledge domain, purpose and navigation
+          context; an existing bundle is reused when it clearly fits, otherwise a
+          specific new bundle may be created. Source-summary titles are derived from
+          content and never copy the uploaded filename, raw source title or alias.
+          Trail review, Topic/Entity discovery and other corpus-global Wiki work run
+          separately in Step 5.
         </p>
 
         {/* Inline status in the existing Summary Creation section (no extra panel). */}
@@ -1421,7 +1426,12 @@ export const MemexQueueManager = ({
         )}
       </section>
 
-      <MemexTrailRefreshSections />
+      <MemexTrailRefreshSections
+        step4Running={processRunning}
+        pendingCount={pendingAliases.length}
+        step4Completed={processProgress?.completed ?? 0}
+        parentBusy={busy || !!doclingBatch.running || !!doclingIngest.running || auditRunning || cleanupRunning || indexRefreshRunning}
+      />
 
       <section style={panelStyle}>
         <details>

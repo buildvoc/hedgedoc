@@ -555,7 +555,11 @@ def run_rebuild_batch(allowed_aliases: set[str] | None = None) -> int:
             child: subprocess.CompletedProcess[Any] | None = None
             scoped_after: list[dict[str, Any]] = []
             try:
-                child = run_child()
+                # Reprocessing an existing source is still Step 4 Summary Creation.
+                # Never fall back into corpus-global Trail maintenance here.
+                child = run_child({
+                    "MEMEX_SOURCE_SUMMARY_ONLY": "1",
+                })
                 scoped_after = read_rows()
             finally:
                 if not scoped_after and QUEUE.exists():

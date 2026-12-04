@@ -116,57 +116,129 @@ const formatSourcePages = (pages: number[]): string => {
 const formatReferenceTitle = (title: string): string =>
   title.replace(/^\s*\d+_[a-z]\s+/i, '').trim() || title
 
-const renderInline = (content: string, keyPrefix: string): ReactNode[] => {
+// MEMEX_WIKI_CHAT_NUMBERED_CITATIONS_V1: one numbering map per answer.
+// Metadata, not model-supplied URLs or titles, controls every citation link.
+type NumberedReference = { page: WikiPage; number: number }
+const referencePagesFor = (pages: WikiPage[]): WikiPage[] => {
+  const seen = new Set<string>()
+  return pages.filter((page) => {
+    if (!/^memex-wiki-[A-Za-z0-9_-]+$/.test(page.alias) || seen.has(page.alias)) return false
+    seen.add(page.alias)
+    return true
+  })
+}
+
+const referenceHref = (page: WikiPage): string =>
+  `/n/${encodeURIComponent(page.alias)}${page.sourceAnchor ? `#${encodeURIComponent(page.sourceAnchor)}` : ''}`
+
+const renderCitation = (refs: NumberedReference[], key: string): ReactNode => (
+  <sup key={key} data-memex-citation='MEMEX_WIKI_CHAT_NUMBERED_CITATIONS_V1'
+    style={{ fontSize: '0.78em', verticalAlign: 'super', lineHeight: 0, whiteSpace: 'nowrap' }}>
+    [{refs.map(({ page, number }, index) => (
+      <span key={page.alias}>
+        {index > 0 ? ', ' : ''}<a href={referenceHref(page)} target='_blank' rel='noreferrer'
+          title={formatReferenceTitle(page.title)}
+          aria-label={`Reference ${number}: ${formatReferenceTitle(page.title)}`}>{number}</a>
+      </span>
+    ))}]
+  </sup>
+)
+
+const renderInline = (
+  content: string,
+  keyPrefix: string,
+  references: Map<string, NumberedReference>,
+  cited?: Set<string>,
+): ReactNode[] => {
   const tokenPattern =
-    /(\[([^\]]+)\]\(([^)]+)\)|\*\*([^*]+)\*\*|`([^`]+)`|\*([^*\n]+)\*)/g
+    /(\[([^\]\n]+)\]\(([^)\n]+)\)|\*\*([^*]+)\*\*|`([^`]+)`|\*([^*\n]+)\*|\[\[([^\]\n]+)\]\]|\[([^\]\n]+)\](?!\())/g
   const output: ReactNode[] = []
   let cursor = 0
   let match: RegExpExecArray | null
   let token = 0
-
   while ((match = tokenPattern.exec(content)) !== null) {
     if (match.index > cursor) output.push(content.slice(cursor, match.index))
-
+    const key = `${keyPrefix}-${token}`
     if (match[2] && match[3]) {
       const href = match[3]
-      const safeHref =
-        href.startsWith('/n/memex-wiki-') ||
-        href.startsWith('http://') ||
-        href.startsWith('https://')
-          ? href
-          : ''
-      output.push(
-        safeHref ? (
-          <a
-            key={`${keyPrefix}-link-${token}`}
-            href={safeHref}
-            target='_blank'
-            rel='noreferrer'>
-            {match[2]}
-          </a>
-        ) : (
-          match[2]
-        ),
-      )
+      const wikiAlias = /^\/n\/(memex-wiki-[A-Za-z0-9_-]+)(?:#[^\s]*)?$/.exec(href)?.[1]
+      const ref = wikiAlias ? references.get(wikiAlias) : undefined
+      if (ref) {
+        cited?.add(ref.page.alias)
+        output.push(renderCitation([ref], key))
+      } else if (href.startsWith('/n/memex-wiki-')) {
+        output.push(match[0])
+      } else {
+        const safeHref = href.startsWith('http://') || href.startsWith('https://') ? href : ''
+        output.push(safeHref ? <a key={key} href={safeHref} target='_blank' rel='noreferrer'>{match[2]}</a> : match[2])
+      }
     } else if (match[4]) {
-      output.push(
-        <strong key={`${keyPrefix}-strong-${token}`}>{match[4]}</strong>,
-      )
+      output.push(<strong key={key}>{renderInline(match[4], key, references, cited)}</strong>)
     } else if (match[5]) {
-      output.push(<code key={`${keyPrefix}-code-${token}`}>{match[5]}</code>)
+      output.push(<code key={key}>{match[5]}</code>)
     } else if (match[6]) {
-      output.push(<em key={`${keyPrefix}-em-${token}`}>{match[6]}</em>)
+      output.push(<em key={key}>{renderInline(match[6], key, references, cited)}</em>)
+    } else {
+      // Support [alias], [alias, alias] and [[alias]]. Leave unmatched or mixed
+      // groups visible verbatim so an invalid citation is never disguised.
+      const aliases = (match[7] ?? match[8] ?? '').split(/[,;]\s*/).map((value) => value.trim())
+      const refs = aliases.map((alias) => references.get(alias))
+      if (refs.length && refs.every((ref): ref is NumberedReference => ref !== undefined)) {
+        refs.forEach((ref) => cited?.add(ref.page.alias))
+        output.push(renderCitation([...new Map(refs.map((ref) => [ref.page.alias, ref])).values()], key))
+      } else {
+        output.push(match[0])
+      }
     }
-
     token += 1
     cursor = match.index + match[0].length
   }
-
   if (cursor < content.length) output.push(content.slice(cursor))
   return output
 }
 
-const renderAnswer = (content: string): ReactNode[] => {
+// MEMEX_WIKI_CHAT_GFM_TABLE_V1: parse pipe tables before paragraph folding.
+const splitTableRow = (line: string): string[] | null => {
+  const text = line.trim()
+  const cells: string[] = []
+  let cell = ''
+  let pipes = 0
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]
+    if (ch === '\\' && text[i + 1] === '|') {
+      cell += '|'
+      i += 1
+    } else if (ch === '\\' && text[i + 1] === '\\') {
+      cell += '\\'
+      i += 1
+    } else if (ch === '|') {
+      cells.push(cell.trim())
+      cell = ''
+      pipes += 1
+    } else {
+      cell += ch
+    }
+  }
+  if (!pipes) return null
+  cells.push(cell.trim())
+  if (text.startsWith('|')) cells.shift()
+  if (text.endsWith('|') && cells[cells.length - 1] === '') cells.pop()
+  return cells.length ? cells : null
+}
+
+const tableAt = (lines: string[], index: number) => {
+  const header = splitTableRow(lines[index] ?? '')
+  const divider = splitTableRow(lines[index + 1] ?? '')
+  if (!header || !divider || header.length !== divider.length ||
+      !divider.every((cell) => /^:?-{1,}:?$/.test(cell))) return null
+  const align = divider.map((cell): 'left' | 'center' | 'right' =>
+    cell.endsWith(':') ? (cell.startsWith(':') ? 'center' : 'right') : 'left')
+  return { header, align }
+}
+
+const renderAnswer = (content: string, pages: WikiPage[], cited?: Set<string>): ReactNode[] => {
+  const references = new Map<string, NumberedReference>(pages.map((page, index) => [page.alias, { page, number: index + 1 }]))
+  const inline = (value: string, key: string) => renderInline(value, key, references, cited)
   const lines = content.replace(/\r\n/g, '\n').split('\n')
   const output: ReactNode[] = []
   let index = 0
@@ -206,6 +278,47 @@ const renderAnswer = (content: string): ReactNode[] => {
       continue
     }
 
+    const table = tableAt(lines, index)
+    if (table) {
+      const start = index
+      const rows: string[][] = []
+      index += 2
+      while (index < lines.length && lines[index].trim()) {
+        if (tableAt(lines, index)) break
+        const row = splitTableRow(lines[index])
+        if (!row || row.length > table.header.length) break
+        rows.push(table.header.map((_, column) => row[column] ?? ''))
+        index += 1
+      }
+      const cellStyle = (column: number) => ({
+        border: '1px solid var(--bs-border-color, #ced4da)',
+        padding: '0.4rem 0.6rem',
+        textAlign: table.align[column],
+        verticalAlign: 'top' as const,
+        overflowWrap: 'anywhere' as const,
+      })
+      output.push(
+        <div key={`table-${start}`} data-memex-table='MEMEX_WIKI_CHAT_GFM_TABLE_V1'
+          style={{ overflowX: 'auto', maxWidth: '100%', margin: '0.6rem 0 0.85rem' }}>
+          <table style={{ borderCollapse: 'collapse', width: '100%', fontSize: '0.95em' }}>
+            <thead>
+              <tr>{table.header.map((cell, column) => (
+                <th key={column} scope='col' style={{ ...cellStyle(column), background: 'var(--bs-tertiary-bg, rgba(0,0,0,.04))' }}>
+                  {inline(cell, `th-${start}-${column}`)}
+                </th>
+              ))}</tr>
+            </thead>
+            <tbody>{rows.map((row, rowIndex) => (
+              <tr key={rowIndex}>{row.map((cell, column) => (
+                <td key={column} style={cellStyle(column)}>{inline(cell, `td-${start}-${rowIndex}-${column}`)}</td>
+              ))}</tr>
+            ))}</tbody>
+          </table>
+        </div>,
+      )
+      continue
+    }
+
     const heading = line.match(/^(#{1,6})\s+(.+)$/)
     if (heading) {
       output.push(
@@ -216,7 +329,7 @@ const renderAnswer = (content: string): ReactNode[] => {
             fontWeight: 650,
             margin: '0.9rem 0 0.35rem',
           }}>
-          {renderInline(heading[2], `heading-${index}`)}
+          {inline(heading[2], `heading-${index}`)}
         </div>,
       )
       index += 1
@@ -233,7 +346,7 @@ const renderAnswer = (content: string): ReactNode[] => {
         <ul key={`ul-${index}`} style={{ margin: '0.4rem 0 0.7rem' }}>
           {items.map((item, itemIndex) => (
             <li key={`ul-${index}-${itemIndex}`}>
-              {renderInline(item, `ul-${index}-${itemIndex}`)}
+              {inline(item, `ul-${index}-${itemIndex}`)}
             </li>
           ))}
         </ul>,
@@ -251,7 +364,7 @@ const renderAnswer = (content: string): ReactNode[] => {
         <ol key={`ol-${index}`} style={{ margin: '0.4rem 0 0.7rem' }}>
           {items.map((item, itemIndex) => (
             <li key={`ol-${index}-${itemIndex}`}>
-              {renderInline(item, `ol-${index}-${itemIndex}`)}
+              {inline(item, `ol-${index}-${itemIndex}`)}
             </li>
           ))}
         </ol>,
@@ -273,7 +386,7 @@ const renderAnswer = (content: string): ReactNode[] => {
             paddingLeft: '0.75rem',
             borderLeft: '3px solid var(--bs-border-color, #ced4da)',
           }}>
-          {renderInline(quotes.join(' '), `quote-${index}`)}
+          {inline(quotes.join(' '), `quote-${index}`)}
         </blockquote>,
       )
       continue
@@ -284,6 +397,7 @@ const renderAnswer = (content: string): ReactNode[] => {
     while (
       index < lines.length &&
       lines[index].trim() &&
+      !tableAt(lines, index) &&
       !/^(#{1,6})\s+/.test(lines[index]) &&
       !/^\s*[-*+]\s+/.test(lines[index]) &&
       !/^\s*\d+\.\s+/.test(lines[index]) &&
@@ -296,12 +410,21 @@ const renderAnswer = (content: string): ReactNode[] => {
 
     output.push(
       <p key={`p-${index}`} style={{ margin: '0.35rem 0 0.7rem' }}>
-        {renderInline(paragraph.join(' '), `p-${index}`)}
+        {inline(paragraph.join(' '), `p-${index}`)}
       </p>,
     )
   }
 
   return output
+}
+
+// MEMEX_WIKI_CHAT_CITED_GRAPH_V1: reuse the visible citation parser, including
+// table cells, not a loose search for aliases inside code or prose.
+const citedGraphPages = (answer: string, pages: WikiPage[]): WikiPage[] => {
+  const known = referencePagesFor(pages)
+  const cited = new Set<string>()
+  renderAnswer(answer, known, cited)
+  return known.filter((page) => cited.has(page.alias))
 }
 
 export const MemexWikiQueryPanel = ({ standalone = false }: Props) => {
@@ -525,7 +648,7 @@ export const MemexWikiQueryPanel = ({ standalone = false }: Props) => {
       await fetch('/memex-wiki-graph-focus', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pages }),
+        body: JSON.stringify({ pages, referenceMode: 'cited', graphVersion: 'MEMEX_WIKI_CHAT_CITED_GRAPH_V2' }),
       })
     } catch {
       // Graph focus is advisory UI state; never fail Wiki Chat because of it.
@@ -632,7 +755,11 @@ ${question}`
       } else {
         setMessages((current) => [...current, assistantMessage])
       }
-      void publishGraphFocus(assistantMessage.pages ?? [])
+      // MEMEX_WIKI_CHAT_CITED_GRAPH_V2: V5.3 completion publishes on the server.
+      // Preserve the callback for explicit operator legacy mode.
+      if (String(assistantMessage.retrieval) !== 'llm-index-navigation') {
+        void publishGraphFocus(citedGraphPages(assistantMessage.content, assistantMessage.pages ?? []))
+      }
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause))
     } finally {
@@ -923,6 +1050,7 @@ ${question}`
         {messages.map((message) => {
           const assistant = message.role === 'assistant'
           const isFilingTarget = filingTargetId === message.id
+          const referencePages = referencePagesFor(message.pages ?? [])
 
           return (
             <div
@@ -993,7 +1121,7 @@ ${question}`
                       overflowWrap: 'anywhere',
                       lineHeight: 1.55,
                     }}>
-                    {renderAnswer(message.content)}
+                    {renderAnswer(message.content, referencePages)}
                   </div>
                 )}
 
@@ -1006,7 +1134,7 @@ ${question}`
                       paddingTop: '0.42rem',
                       minHeight: '1.8rem',
                     }}>
-                    {message.pages?.length ? (
+                    {referencePages.length ? (
                       <details>
                         <summary
                           style={{
@@ -1015,7 +1143,7 @@ ${question}`
                             paddingRight: '4.4rem',
                             lineHeight: '1.7rem',
                           }}>
-                          References ({message.pages.length})
+                          References ({referencePages.length})
                         </summary>
                         <div
                           style={{
@@ -1024,7 +1152,7 @@ ${question}`
                             marginTop: '0.55rem',
                             paddingRight: '0.1rem',
                           }}>
-                          {message.pages.map((page) => (
+                          {referencePages.map((page, referenceIndex) => (
                             <div
                               key={page.alias}
                               style={{
@@ -1033,7 +1161,10 @@ ${question}`
                                 paddingTop: '0.45rem',
                               }}>
                               <div>
-                                <strong>{formatReferenceTitle(page.title)}</strong>
+                                <strong><a href={referenceHref(page)} target='_blank' rel='noreferrer'
+                                  title={formatReferenceTitle(page.title)}>
+                                  {referenceIndex + 1}. {formatReferenceTitle(page.title)}
+                                </a></strong>
                               </div>
                               <div
                                 style={{
