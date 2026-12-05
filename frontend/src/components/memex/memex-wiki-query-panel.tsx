@@ -47,9 +47,11 @@ type ChatMessage = {
   id: string
   role: 'user' | 'assistant'
   content: string
+  streaming?: boolean
   selectionContext?: string
   question?: string
   format?: OutputFormat
+  completed?: boolean
   aliases?: string[]
   pages?: WikiPage[]
   model?: string
@@ -144,6 +146,21 @@ const renderCitation = (refs: NumberedReference[], key: string): ReactNode => (
   </sup>
 )
 
+// MEMEX_WIKI_CHAT_UNICODE_ARROWS_V1: render standalone TeX arrows in prose.
+// Leave literal code, link targets and other mathematical expressions untouched.
+const chatArrowSymbols = new Map<string, string>([
+  ['to', '→'], ['rightarrow', '→'], ['leftarrow', '←'], ['gets', '←'],
+  ['leftrightarrow', '↔'], ['Rightarrow', '⇒'], ['Leftarrow', '⇐'],
+  ['Leftrightarrow', '⇔'], ['implies', '⇒'], ['iff', '⇔'],
+  ['longrightarrow', '⟶'], ['longleftarrow', '⟵'], ['longleftrightarrow', '⟷'],
+  ['Longrightarrow', '⟹'], ['Longleftarrow', '⟸'], ['Longleftrightarrow', '⟺'],
+  ['uparrow', '↑'], ['downarrow', '↓'], ['updownarrow', '↕'], ['mapsto', '↦'],
+])
+const renderChatPlainText = (text: string): string =>
+  text.replace(/(?<![\\$])\$\s*\\([A-Za-z]+)\s*\$(?!\$)|\\\(\s*\\([A-Za-z]+)\s*\\\)/g,
+    (original, dollarCommand: string | undefined, parenCommand: string | undefined) =>
+      chatArrowSymbols.get(dollarCommand ?? parenCommand ?? '') ?? original)
+
 const renderInline = (
   content: string,
   keyPrefix: string,
@@ -157,7 +174,7 @@ const renderInline = (
   let match: RegExpExecArray | null
   let token = 0
   while ((match = tokenPattern.exec(content)) !== null) {
-    if (match.index > cursor) output.push(content.slice(cursor, match.index))
+    if (match.index > cursor) output.push(renderChatPlainText(content.slice(cursor, match.index)))
     const key = `${keyPrefix}-${token}`
     if (match[2] && match[3]) {
       const href = match[3]
@@ -193,7 +210,7 @@ const renderInline = (
     token += 1
     cursor = match.index + match[0].length
   }
-  if (cursor < content.length) output.push(content.slice(cursor))
+  if (cursor < content.length) output.push(renderChatPlainText(content.slice(cursor)))
   return output
 }
 
@@ -236,7 +253,67 @@ const tableAt = (lines: string[], index: number) => {
   return { header, align }
 }
 
-const renderAnswer = (content: string, pages: WikiPage[], cited?: Set<string>): ReactNode[] => {
+// MEMEX_WIKI_CHAT_MERMAID_V1: lazy, completed-answer-only diagram rendering.
+// Use the existing Mermaid dependency; never attach model-provided SVG handlers.
+const ChatMermaidDiagram = ({ code }: { code: string }) => {
+  const [src, setSrc] = useState('')
+  const [failed, setFailed] = useState(false)
+
+  useEffect(() => {
+    let cancelled = false
+    setSrc('')
+    setFailed(false)
+    const render = async () => {
+      try {
+        // Reject configuration directives/front matter and bound model output.
+        const diagram = code.trim()
+        if (diagram.length > 20000 || /%%\s*\{/.test(diagram) ||
+            !/^(?:graph|flowchart|classDiagram|sequenceDiagram|erDiagram|stateDiagram(?:-v2)?)(?:\s|$)/.test(diagram)) {
+          throw new Error('Unsupported or unsafe Mermaid diagram')
+        }
+        const { default: mermaid } = await import('mermaid')
+        if (cancelled) return
+        mermaid.initialize({
+          startOnLoad: false,
+          securityLevel: 'strict',
+          htmlLabels: false,
+          flowchart: { htmlLabels: false },
+          maxTextSize: 20000,
+          maxEdges: 300,
+          suppressErrorRendering: true,
+        })
+        const { svg } = await mermaid.render(`memex-chat-diagram-${newId()}`, diagram)
+        // An SVG image is non-interactive: no injected markup or bindFunctions.
+        if (!cancelled) setSrc(`data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`)
+      } catch {
+        if (!cancelled) setFailed(true)
+      }
+    }
+    void render()
+    return () => { cancelled = true }
+  }, [code])
+
+  return (
+    <div data-memex-mermaid='MEMEX_WIKI_CHAT_MERMAID_V1'
+      style={{ margin: '0.6rem 0', overflowX: 'auto', maxWidth: '100%' }}>
+      {src && !failed ? (
+        <>
+          <img src={src} alt='Mermaid diagram' onError={() => setFailed(true)}
+            style={{ display: 'block', width: 'auto', height: 'auto', maxWidth: '100%',
+              maxHeight: 'min(55vh, 480px)', objectFit: 'contain', margin: '0 auto' }} />
+          <details><summary>Diagram source</summary><pre><code>{code}</code></pre></details>
+        </>
+      ) : (
+        <>
+          <div role='status'>{failed ? 'Diagram could not render; source retained.' : 'Rendering diagram…'}</div>
+          <pre style={{ overflowX: 'auto' }}><code>{code}</code></pre>
+        </>
+      )}
+    </div>
+  )
+}
+
+const renderAnswer = (content: string, pages: WikiPage[], cited?: Set<string>, renderDiagrams = false): ReactNode[] => {
   const references = new Map<string, NumberedReference>(pages.map((page, index) => [page.alias, { page, number: index + 1 }]))
   const inline = (value: string, key: string) => renderInline(value, key, references, cited)
   const lines = content.replace(/\r\n/g, '\n').split('\n')
@@ -259,7 +336,13 @@ const renderAnswer = (content: string, pages: WikiPage[], cited?: Set<string>): 
         code.push(lines[index])
         index += 1
       }
-      if (index < lines.length) index += 1
+      const closed = index < lines.length
+      if (closed) index += 1
+      if (renderDiagrams && closed && language.toLowerCase() === 'mermaid') {
+        const diagram = code.join('\n')
+        output.push(<ChatMermaidDiagram key={`mermaid-${index}`} code={diagram} />)
+        continue
+      }
       output.push(
         <pre
           key={`code-${index}`}
@@ -706,6 +789,7 @@ ${question}`
               id: assistantId,
               role: 'assistant',
               content: '',
+              streaming: true,
               question,
               format: metadata.format,
               aliases: Array.isArray(metadata.aliases) ? metadata.aliases : [],
@@ -737,6 +821,7 @@ ${question}`
         id: assistantId,
         role: 'assistant',
         content: answer,
+        completed: true,
         question,
         format: body.format,
         aliases: Array.isArray(body.aliases) ? body.aliases : [],
@@ -1121,11 +1206,11 @@ ${question}`
                       overflowWrap: 'anywhere',
                       lineHeight: 1.55,
                     }}>
-                    {renderAnswer(message.content, referencePages)}
+                    {renderAnswer(message.content, referencePages, undefined, message.completed === true)}
                   </div>
                 )}
 
-                {assistant ? (
+                {assistant && !message.streaming ? (
                   <div
                     style={{
                       position: 'relative',

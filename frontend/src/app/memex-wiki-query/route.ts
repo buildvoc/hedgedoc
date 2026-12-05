@@ -1064,7 +1064,7 @@ const okfName = (value: string): string =>
   value.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase()
 const TRACE_DIR = '/data/projects/hedgedoc/memex/query-traces'
 type TraceCall = {
-  stage: string; startedAt: string; completedAt?: string; status: string;
+  stage: string; startedAt: string; completedAt?: string; firstTextAt?: string; status: string;
   prompt: string; system: string; maxTokens: number; temperature: number;
   candidateAliases: string[]; readAliases: string[]; selectedAliases?: string[];
   output?: string; error?: string; validationError?: string; plannerGrammar?: string;
@@ -1373,9 +1373,11 @@ const prepareIndexAnswer = async (trace:QueryTrace, question:string, history:Cha
   const groups=partition(compact.entries,e=>e.line.length,available)
   if(groups.length>16)throw new Error('Catalogue needs more than 16 compact index passes; no pages silently omitted')
   trace.navigation={version:53,indexLevel:compact.level,indexGroups:groups.length,followRequested:false,followMode:'not-requested',initialCount:0}
+  // MEMEX_V53_CHAT_SHARED_INDEX_PREFIX_V1: keep the first index request byte-for-byte unchanged.
+  const indexPrefix=(group:CompactRow[])=>head+compactLegend(compact.level)+group.map(e=>e.line).join('\n')
   let explore=false
   for(const group of groups){
-    const plan=await choosePages(trace,'index',head+compactLegend(compact.level)+group.map(e=>e.line).join('\n')+query,group.map(e=>e.row),[],settings,signal,16,true)
+    const plan=await choosePages(trace,'index',indexPrefix(group)+query,group.map(e=>e.row),[],settings,signal,16,true)
     for(const id of plan.ids)selected.add(id)
     explore=explore||plan.explore
   }
@@ -1426,9 +1428,18 @@ const prepareIndexAnswer = async (trace:QueryTrace, question:string, history:Cha
       mode='linked-and-okf-neighbours'
     }
     if(followRows.length&&compactSize(followCompact.entries)<=availableFollow){
-      trace.navigation.followMode=mode
+      // The direct single-slot llama.cpp path can reuse the complete preceding
+      // index prefix when the full catalogue and read pages still fit together.
+      // Already-read rows remain visible for prefix identity but are excluded
+      // from the selectable scope by choosePages (grammar and validation).
+      const sharedFollow=mode==='all-remaining'&&groups.length===1&&settings.provider==='llamacpp'
+        ? indexPrefix(groups[0])+'\nWIKI PAGE EXPLORATION. Read the full pages below before deciding whether additional evidence is needed. All catalogue IDs except the already-read IDs are eligible candidates. Do not select already-read IDs. Return no additional pages if the evidence is sufficient.\nALREADY READ IDS (not selectable): '+firstRead.map(([id])=>id).join(', ')+'\nFULL PAGES\n'+firstRead.map(([,entry])=>entry.doc).join('\n\n')+query
+        : ''
+      const reuseIndexPrefix=sharedFollow.length>0&&sharedFollow.length+3500<=budget
+      trace.navigation.followMode=reuseIndexPrefix?'all-remaining-shared-prefix':mode
       await saveQueryTrace(trace)
-      const plan=await choosePages(trace,'follow',prefix+compactLegend(followCompact.level)+followCompact.entries.map(e=>e.line).join('\n')+query,followRows,firstRead.map(([,e])=>e.page.alias),settings,signal,6,false)
+      const followPrompt=reuseIndexPrefix?sharedFollow:prefix+compactLegend(followCompact.level)+followCompact.entries.map(e=>e.line).join('\n')+query
+      const plan=await choosePages(trace,'follow',followPrompt,followRows,firstRead.map(([,e])=>e.page.alias),settings,signal,6,false)
       for(const id of plan.ids)selected.add(id)
     }else{
       trace.navigation.followMode=followRows.length?'skipped-context-budget':'skipped-no-candidates'
@@ -1546,7 +1557,9 @@ const traceAnswerStream=async(trace:QueryTrace,prompt:string,settings:MemexModel
   }
   return new Response(new ReadableStream<Uint8Array>({
     async pull(controller){try{const chunk=await reader.read();if(chunk.done){await finish('completed');controller.close();reader.releaseLock();return}
-      answer+=decoder.decode(chunk.value,{stream:true});controller.enqueue(chunk.value)
+      const text=decoder.decode(chunk.value,{stream:true});answer+=text
+      if(!call.firstTextAt&&text.trim())call.firstTextAt=new Date().toISOString()
+      controller.enqueue(chunk.value)
     }catch(error){try{await finish('error',error)}finally{await reader.cancel().catch(()=>undefined);reader.releaseLock();controller.error(error)}}},
     async cancel(reason){try{await reader.cancel(reason)}finally{await finish('cancelled',reason);reader.releaseLock()}},
   }))
